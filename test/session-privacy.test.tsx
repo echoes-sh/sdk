@@ -475,13 +475,18 @@ describe("replay privacy", () => {
       sendPageTitle: false,
       sendReferrer: false,
       sendUtmParams: false,
+      trackClicks: false,
+      trackErrors: false,
       trackPageViews: true,
     });
     const own = resolveAnalyticsConfig({ apiKey: API_KEY, privacy: "strict", blockMedia: false, trackPageViews: false });
+    expect(resolveAnalyticsConfig({ apiKey: API_KEY, privacy: "strict", trackClicks: true }).trackClicks).toBe(true);
     expect(own.blockMedia).toBe(false);
     expect(own.trackPageViews).toBe(false);
     expect(resolveAnalyticsConfig({ apiKey: API_KEY })).toMatchObject({
       maskAllText: false,
+      trackClicks: true,
+      trackErrors: true,
       blockMedia: false,
       sendPageTitle: true,
     });

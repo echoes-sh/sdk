@@ -47,6 +47,9 @@ const DEFAULT_CONFIG: Partial<AnalyticsConfig> = {
 
 /** What `privacy: "strict"` sets, unless the app sets an option itself */
 const STRICT_PRIVACY: Partial<AnalyticsConfig> = {
+  // Click labels and error messages bypass rrweb and can contain private text.
+  trackClicks: false,
+  trackErrors: false,
   maskAllText: true,
   maskInputs: true,
   blockMedia: true,

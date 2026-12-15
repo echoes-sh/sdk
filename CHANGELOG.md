@@ -2,7 +2,7 @@
 
 ## 1.3.1
 
-Analytics and session replay can now run behind a consent choice, and send less about the visitor. Fixes from a privacy review of an app (Ours) that had to replace the SDK with its own client; that client is the reference for each fix. Apps on 1.3.0 keep working; the fixed behaviours are listed below.
+This release fixes consent withdrawal, session boundaries and replay masking. By default, the SDK now removes query strings and fragments from page URLs. The new strict preset disables automatic click and error tracking to keep labels and messages out of event payloads.
 
 ### Added
 

@@ -502,7 +502,7 @@ Both expose `track`, `pageview`, `identify`, `getSessionId`, `getVisitorId`, `fl
 | Option | Default | What it does |
 | --- | --- | --- |
 | `sanitizeUrl` | origin + path | Applied to every URL sent: events, page views, referrers, error sources, the replay's page address. The default drops the query string and hash. |
-| `privacy` | `"default"` | `"strict"` turns on `maskAllText`, `maskInputs`, `blockMedia`, `slimDOM`, `scrubAttributes` and turns off `sendPageTitle`, `sendReferrer`, `sendUtmParams`. Options you set yourself win. |
+| `privacy` | `"default"` | `"strict"` turns on `maskAllText`, `maskInputs`, `blockMedia`, `slimDOM`, `scrubAttributes` and turns off `trackClicks`, `trackErrors`, `sendPageTitle`, `sendReferrer`, `sendUtmParams`. Options you set yourself win. |
 | `maskInputs` | `true` | Masks field values in replays (input events and `value` attributes are blanked, file, checkbox and radio included). |
 | `maskAllText` | `false` | Masks every text in replays. |
 | `blockMedia` | `false` | Blocks `img, picture, video, canvas, iframe, svg image` in replays (empty boxes of their size). |
@@ -512,6 +512,8 @@ Both expose `track`, `pageview`, `identify`, `getSessionId`, `getVisitorId`, `fl
 | `sendReferrer` | `true` | `false` sends no referrer, with page views or the session. |
 | `sendUtmParams` | `true` | `false` sends no UTM parameters with the session. |
 | `trackPageViews`, `trackClicks`, `trackScroll`, `trackErrors`, `trackVisibility` | `true` | Turn automatic tracking off one by one; `pageview()` and `track()` still work. |
+
+Strict mode still sends the custom event names, properties and identifiers you provide. Keep personal data out of those fields. Use `sanitizeUrl` for private path segments and `blockedElements` for sensitive page regions such as drawings.
 
 A replay event too large to upload (over Echoes' 768 KiB request limit even on its own) stops that session's replay, rather than sending what follows without it.
 

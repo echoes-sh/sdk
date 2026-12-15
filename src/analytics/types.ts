@@ -159,7 +159,7 @@ export interface AnalyticsConfig {
   /**
    * A privacy preset. `"strict"` sets `maskAllText`, `maskInputs`,
    * `blockMedia`, `slimDOM` and `scrubAttributes` to true and
-   * `sendPageTitle`, `sendReferrer` and `sendUtmParams` to false. Options you
+   * `trackClicks`, `trackErrors`, `sendPageTitle`, `sendReferrer` and `sendUtmParams` to false. Options you
    * set yourself win over the preset.
    * @default "default"
    */
@@ -423,7 +423,7 @@ export interface AnalyticsContextValue {
    * Identify the current user, or `null` once signed out. Signing in keeps
    * the session; signing out or another user starts a new one.
    */
-  identify: (userId: string | null, traits?: Record<string, unknown>) => void;
+  identify(userId: string | null, traits?: Record<string, unknown>): void;
 
   /**
    * Get the current session ID
