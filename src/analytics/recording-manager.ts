@@ -90,6 +90,8 @@ export class RecordingManager {
   private inFlight: Promise<void> | null = null;
   private nextFlush: Promise<void> | null = null;
   private pendingIsLast: boolean = false;
+  /** A final chunk failed to upload; the retry must still be marked last */
+  private finalPending: boolean = false;
   private destroyed: boolean = false;
   private recordingStartTime: number = 0;
   private maxDurationMs: number;
@@ -325,7 +327,11 @@ export class RecordingManager {
     return this.inFlight;
   }
 
-  private async uploadBuffered(isLast: boolean): Promise<void> {
+  private async uploadBuffered(requestedLast: boolean): Promise<void> {
+    const isLast = requestedLast || this.finalPending;
+    // One session for every part of this drain, even if it rolls over meanwhile
+    const sessionId = this.config.sessionManager.getSessionId();
+
     // Take events from buffer
     const eventsToSend = [...this.events];
     this.events = [];
@@ -341,6 +347,7 @@ export class RecordingManager {
       this.log("Failed to encode chunk:", error);
       this.events = [...eventsToSend, ...this.events];
       this.startTime = chunkStartTime;
+      if (isLast) this.finalPending = true;
       this.config.onError(error instanceof Error ? error : new Error(String(error)));
       return;
     }
@@ -352,7 +359,7 @@ export class RecordingManager {
       const startTime = first ? chunkStartTime : part.events[0].timestamp;
 
       const chunk: RecordingChunk = {
-        sessionId: this.config.sessionManager.getSessionId(),
+        sessionId,
         chunkIndex: this.chunkIndex,
         events: part.data,
         eventCount: part.events.length,
@@ -369,11 +376,13 @@ export class RecordingManager {
         const unsent = parts.slice(i).flatMap((p) => p.events);
         this.events = [...unsent, ...this.events];
         this.startTime = startTime;
+        if (isLast) this.finalPending = true;
         this.config.onError(error instanceof Error ? error : new Error(String(error)));
         return;
       }
 
       this.chunkIndex++;
+      if (chunk.isLast) this.finalPending = false;
       this.log(
         `Chunk ${chunk.chunkIndex} uploaded:`,
         part.events.length,

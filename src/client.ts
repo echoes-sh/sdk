@@ -181,17 +181,17 @@ export class Echoes {
 
     // Link the feedback to the analytics session it was written in
     const session = this.sessionContext();
-    if (session) {
-      metadata._session = session;
-      await this.flushAnalytics();
-    }
+    if (session) metadata._session = session;
 
+    // Built before waiting on analytics, so it holds what was validated
     const payload = {
       category: params.category,
       message: params.message,
       userIdentifier: params.userIdentifier ?? this.config.defaultUserIdentifier,
       metadata,
     };
+
+    if (session) await this.flushAnalytics();
 
     this.log("Sending feedback:", payload);
 
@@ -208,7 +208,7 @@ export class Echoes {
     ) {
       this.trackAnalytics(FEEDBACK_SUBMITTED_EVENT, {
         feedbackId: data.feedbackId,
-        category: params.category,
+        category: payload.category,
       });
       // Send the marker and the last replay data now, without waiting
       this.flushInBackground();

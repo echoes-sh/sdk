@@ -325,6 +325,123 @@ describe("EventBatcher", () => {
     b.destroy();
   });
 
+  it("sends events kept from a failed upload on the next flush, without a new event", async () => {
+    vi.useFakeTimers();
+    let failing = true;
+    const { calls } = stubFetch((call) =>
+      failing ? new Response(JSON.stringify({ error: "down" }), { status: 503 }) : defaultReply(call)
+    );
+    const b = make();
+    b.add(event("kept"));
+    const first = b.flush();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await first;
+    expect(b.getQueueSize()).toBe(1);
+
+    failing = false;
+    await b.flush();
+    expect(eventsIn(calls[calls.length - 1]).map((e) => e.name)).toEqual(["kept"]);
+    expect(b.getQueueSize()).toBe(0);
+    b.destroy();
+  });
+
+  it("keeps one upload in flight when onError calls flush()", async () => {
+    let open = 0;
+    let maxOpen = 0;
+    const releases: Array<() => void> = [];
+    stubFetch(
+      (call) =>
+        new Promise<Response>((resolve) => {
+          open++;
+          maxOpen = Math.max(maxOpen, open);
+          releases.push(() => {
+            open--;
+            resolve(defaultReply(call));
+          });
+        })
+    );
+    let b: EventBatcher | null = null;
+    b = make({
+      onError: () => {
+        b!.add(event("diagnostic"));
+        void b!.flush();
+      },
+    });
+    b.add(event("ok"));
+    b.add(event("huge", { blob: noise(800 * 1024) }));
+    const flushed = b.flush();
+    await vi.waitFor(() => expect(releases.length).toBeGreaterThanOrEqual(1));
+    while (releases.length) {
+      releases.shift()!();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    await flushed;
+    expect(maxOpen).toBe(1);
+    b.destroy();
+  });
+
+  it("sizes batches with the real envelope, so a long user id can't push a POST over the limit", async () => {
+    const { calls } = stubFetch();
+    const onError = vi.fn();
+    const sessionManager = new SessionManager({ timeout: 60_000 });
+    sessionManager.identify(noise(100 * 1024));
+    const b = make({ sessionManager, onError });
+    b.add(event("small"));
+    b.add(event("big", { blob: noise(700 * 1024) }));
+    await b.flush();
+
+    for (const call of calls) expect(call.bytes).toBeLessThanOrEqual(LIMIT);
+    expect(calls.flatMap(eventsIn).map((e) => e.name)).toEqual(["small"]);
+    expect(onError).toHaveBeenCalled();
+    b.destroy();
+  });
+
+  it("drops an event that can't be serialized, reports it, and sends the others", async () => {
+    const { calls } = stubFetch();
+    const onError = vi.fn();
+    const b = make({ onError });
+    b.add(event("good"));
+    b.add(event("bad", { value: 1n }));
+    await b.flush();
+
+    expect(calls.flatMap(eventsIn).map((e) => e.name)).toEqual(["good"]);
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/can't be serialized/) })
+    );
+    b.destroy();
+  });
+
+  it("finishes teardown even when a queued event can't be serialized", () => {
+    const { calls } = stubFetch();
+    const b = make();
+    b.add(event("bad", { value: 1n }));
+    b.add(event("good"));
+    expect(() => b.destroy()).not.toThrow();
+    expect(calls.flatMap(eventsIn).map((e) => e.name)).toEqual(["good"]);
+    b.add(event("late"));
+    expect(b.getQueueSize()).toBe(0);
+  });
+
+  it("falls back to a synchronous XHR on unload when fetch is missing", () => {
+    const sent: string[] = [];
+    class FakeXHR {
+      status = 200;
+      open() {}
+      setRequestHeader() {}
+      send(body: string) {
+        sent.push(body);
+      }
+    }
+    vi.stubGlobal("fetch", undefined);
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    const b = make();
+    b.add(event("last"));
+    b.destroy();
+
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0]).events.map((e: { name: string }) => e.name)).toEqual(["last"]);
+  });
+
   it("on unload, uses keepalive only while the bodies fit the shared quota", () => {
     const { calls } = stubFetch();
     const b = make();
@@ -483,6 +600,46 @@ describe("RecordingManager", () => {
     play(rr({ n: 3 }));
     await rm.flush();
     expect(calls).toHaveLength(1);
+  });
+
+  it("keeps the final flag when the last chunk fails, so the retry is still marked last", async () => {
+    let n = 0;
+    const { calls } = stubFetch((call) =>
+      ++n === 1 ? new Response(JSON.stringify({ error: "busy" }), { status: 503 }) : defaultReply(call)
+    );
+    const rm = await started({ onError: vi.fn() });
+    play(rr({ n: 1 }));
+    await rm.stop();
+    expect(chunkOf(calls[0]).isLast).toBe(true);
+
+    await rm.flush();
+    expect(calls).toHaveLength(2);
+    expect(chunkOf(calls[1]).isLast).toBe(true);
+    expect((await decoded(calls[1])).map((e) => e.data.n)).toEqual([1]);
+  });
+
+  it("uploads every part of a split drain under the session it started with", async () => {
+    const releases: Array<() => void> = [];
+    const { calls } = stubFetch(
+      (call) => new Promise<Response>((resolve) => releases.push(() => resolve(defaultReply(call))))
+    );
+    const sessionManager = new SessionManager({ timeout: 60_000 });
+    const original = sessionManager.getSessionId();
+    const rm = await started({ sessionManager });
+    for (let n = 0; n < 8; n++) play(rr({ n, blob: noise(100 * 1024) }));
+    const flushed = rm.flush();
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+
+    vi.spyOn(sessionManager, "getSessionId").mockReturnValue("sess_new");
+    while (releases.length) {
+      releases.shift()!();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    await flushed;
+
+    expect(calls.length).toBeGreaterThan(1);
+    expect(new Set(calls.map((c) => chunkOf(c).sessionId))).toEqual(new Set([original]));
+    rm.destroy();
   });
 
   it("never rejects flush() when the upload fails", async () => {

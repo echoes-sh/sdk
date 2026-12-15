@@ -35,8 +35,6 @@ const DEFAULT_BASE_URL = "https://echoes.sh";
 const MAX_RETRY_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 1000;
 
-/** Room left in a POST for the batch envelope (ids, session metadata) */
-const ENVELOPE_RESERVE_BYTES = 8 * 1024;
 
 /**
  * The session a set of drained events belongs to, captured once so every
@@ -101,7 +99,7 @@ export class EventBatcher {
     if (this.timer) return;
 
     this.timer = setInterval(() => {
-      if (this.queue.length > 0) {
+      if (this.hasPending()) {
         this.flush();
       }
     }, this.config.batchInterval);
@@ -156,21 +154,29 @@ export class EventBatcher {
       return this.nextFlush;
     }
 
-    if (this.queue.length === 0) return Promise.resolve();
+    // Events kept from a failed upload count too, so they go out without
+    // waiting for a new event
+    if (!this.hasPending()) return Promise.resolve();
 
-    this.inFlight = this.flushQueue().finally(() => {
+    this.inFlight = this.flushGroups(this.drain()).finally(() => {
       this.inFlight = null;
     });
     return this.inFlight;
   }
 
-  private async flushQueue(): Promise<void> {
-    const groups = this.drain();
+  private hasPending(): boolean {
+    return this.queue.length > 0 || this.retry.length > 0;
+  }
+
+  private async flushGroups(groups: PendingGroup[]): Promise<void> {
+    // Yield first so this.inFlight is set before anything here can call
+    // onError, whose handler may call flush() again
+    await Promise.resolve();
 
     for (let g = 0; g < groups.length; g++) {
       const { context } = groups[g];
       // Stay within the endpoint's limits: at most 500 events and 768 KiB a POST
-      const batches = this.split(groups[g].events);
+      const batches = this.split(context, groups[g].events);
 
       for (let i = 0; i < batches.length; i++) {
         try {
@@ -182,7 +188,7 @@ export class EventBatcher {
             { context, events: batches.slice(i).flat() },
             ...groups.slice(g + 1),
           ]);
-          this.config.onError?.(error instanceof Error ? error : new Error(String(error)));
+          this.reportError(error);
           return;
         }
       }
@@ -230,23 +236,53 @@ export class EventBatcher {
   }
 
   /**
-   * Splits events into batches the endpoint accepts. An event too large to
-   * send on its own is dropped and reported through onError.
+   * Splits events into batches the endpoint accepts, sized with the real
+   * envelope. An event that can't be serialized (a BigInt, a cycle) or is
+   * too large to send on its own is dropped and reported through onError,
+   * and the others are still sent.
    */
-  private split(events: TrackingEvent[]): TrackingEvent[][] {
+  private split(context: BatchContext, events: TrackingEvent[]): TrackingEvent[][] {
+    const sizes = new Map<TrackingEvent, number>();
+    const serializable: TrackingEvent[] = [];
+    let unserializable = 0;
+    for (const event of events) {
+      try {
+        sizes.set(event, byteLength(JSON.stringify(event)) + 1);
+        serializable.push(event);
+      } catch {
+        unserializable++;
+      }
+    }
+    if (unserializable > 0) {
+      this.log("Dropping events that can't be serialized:", unserializable);
+      this.reportError(
+        new Error(`Dropped ${unserializable} analytics event(s) that can't be serialized to JSON`)
+      );
+    }
+
+    const envelope = byteLength(JSON.stringify(this.payload(context, [])));
     const { groups, oversized } = splitBySize(
-      events,
+      serializable,
       MAX_EVENTS_PER_BATCH,
-      MAX_POST_BYTES - ENVELOPE_RESERVE_BYTES,
-      (event) => byteLength(JSON.stringify(event)) + 1
+      MAX_POST_BYTES - envelope,
+      (event) => sizes.get(event) ?? 0
     );
     if (oversized.length > 0) {
       this.log("Dropping events too large to send:", oversized.length);
-      this.config.onError?.(
+      this.reportError(
         new Error(`Dropped ${oversized.length} analytics event(s) larger than the upload limit`)
       );
     }
     return groups;
+  }
+
+  /** Calls onError, never letting the app's handler break a flush */
+  private reportError(error: unknown): void {
+    try {
+      this.config.onError?.(error instanceof Error ? error : new Error(String(error)));
+    } catch (handlerError) {
+      this.log("onError threw:", handlerError);
+    }
   }
 
   /**
@@ -258,7 +294,7 @@ export class EventBatcher {
 
     let keepaliveBytes = 0;
     for (const { context, events } of groups) {
-      for (const batch of this.split(events)) {
+      for (const batch of this.split(context, events)) {
         const withMetadata = context.session !== undefined;
         const body = JSON.stringify(this.payload(context, batch));
         // Only the first batch of a session carries its metadata
@@ -351,6 +387,11 @@ export class EventBatcher {
     body: string,
     keepalive: boolean
   ): void {
+    if (typeof fetch !== "function") {
+      this.sendSyncXHR(context, withMetadata, body);
+      return;
+    }
+
     try {
       postJson(`${this.config.baseUrl}/api/v1/analytics/events`, this.config.apiKey, body, {
         keepalive,
@@ -419,8 +460,11 @@ export class EventBatcher {
     this.removeUnloadHandlers = null;
 
     // Final flush, before marking destroyed (flush and add stop working after)
-    this.flushSync();
-    this.destroyed = true;
+    try {
+      this.flushSync();
+    } finally {
+      this.destroyed = true;
+    }
   }
 
   /**

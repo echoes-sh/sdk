@@ -109,6 +109,23 @@ describe("send() with an analytics session", () => {
     expect(analytics.track).not.toHaveBeenCalled();
   });
 
+  it("sends what was validated, even if the caller changes params while analytics flushes", async () => {
+    const { calls } = mockFetch(accepted);
+    const params = { category: "bug" as const, message: "Render is black" };
+    const analytics = source({
+      flush: vi.fn(async () => {
+        Object.assign(params, { category: "praise", message: "" });
+      }),
+    });
+    await client(analytics).send(params);
+
+    expect(calls[0].body).toMatchObject({ category: "bug", message: "Render is black" });
+    expect(analytics.track).toHaveBeenCalledWith("feedback_submitted", {
+      feedbackId: "fb_1",
+      category: "bug",
+    });
+  });
+
   it("does not track anything when the feedback is refused", async () => {
     mockFetch({ status: 400, json: { error: "Message too long" } });
     const analytics = source();
@@ -273,6 +290,7 @@ describe("EventBatcher.flush()", () => {
     const y = b.flush();
     expect(x).toBe(y);
 
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
     releases[0]();
     await vi.waitFor(() => expect(bodies).toHaveLength(2));
     releases[1]();

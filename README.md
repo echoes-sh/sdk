@@ -452,7 +452,11 @@ function SignedIn({ user }) {
 
 function HelpForm({ user }) {
   const { send } = useFeedback();
-  return <form onSubmit={() => send({ category: "bug", message, userIdentifier: user.id })} />;
+  const onSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    send({ category: "bug", message, userIdentifier: user.id });
+  };
+  return <form onSubmit={onSubmit} />;
 }
 ```
 
