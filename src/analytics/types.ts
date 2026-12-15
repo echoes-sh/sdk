@@ -380,7 +380,7 @@ export interface AnalyticsContextValue {
   stopRecording: () => void;
 
   /**
-   * Flush any pending events immediately
+   * Send pending events and buffered replay data immediately
    */
   flush: () => Promise<void>;
 }

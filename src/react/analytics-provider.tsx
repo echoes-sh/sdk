@@ -25,7 +25,8 @@ import type { AnalyticsConfig, AnalyticsContextValue } from "../analytics/types"
 // CONTEXT
 // ============================================================================
 
-const AnalyticsContext = createContext<AnalyticsContextValue | null>(null);
+/** @internal Read by EchoesProvider's useEchoes() to link feedback to the session */
+export const AnalyticsContext = createContext<AnalyticsContextValue | null>(null);
 
 // ============================================================================
 // PROVIDER PROPS
@@ -333,9 +334,12 @@ export function EchoesAnalyticsProvider({
     }
   }, [config.debug]);
 
-  // Flush events
+  // Flush events and buffered replay data
   const flush = useCallback(async () => {
-    await eventBatcherRef.current?.flush();
+    await Promise.all([
+      eventBatcherRef.current?.flush(),
+      recordingManagerRef.current?.flush(),
+    ]);
   }, []);
 
   // Context value

@@ -18,6 +18,32 @@ export interface ExperimentContext {
 export type { ExperimentClient, ActiveExperiments };
 
 /**
+ * Where feedback finds the analytics session it was written in, so the
+ * dashboard can show what the user did before sending it.
+ *
+ * The value returned by `useEchoesAnalytics()` fits this shape, and inside
+ * both `EchoesAnalyticsProvider` and `EchoesProvider` it is wired up for you.
+ */
+export interface FeedbackSessionSource {
+  /** The current analytics session id, or null when there is none */
+  getSessionId(): string | null;
+  /** The current visitor id, or null when there is none */
+  getVisitorId(): string | null;
+  /** Send the analytics events still waiting in the queue */
+  flush?(): Promise<void>;
+  /** Record a custom analytics event */
+  track?(eventName: string, properties?: Record<string, unknown>): void;
+}
+
+/**
+ * Added to feedback metadata as `_session` when an analytics session is known
+ */
+export interface FeedbackSessionContext {
+  sessionId: string;
+  visitorId?: string;
+}
+
+/**
  * Configuration options for the Echoes client
  */
 export interface EchoesConfig {
@@ -59,6 +85,14 @@ export interface EchoesConfig {
    * When provided, active experiments will be automatically added to feedback metadata
    */
   experimentClient?: ExperimentClient;
+
+  /**
+   * Analytics session to link feedback to. When set, each feedback carries
+   * `metadata._session` ({ sessionId, visitorId }), pending analytics events
+   * are flushed before it is sent, and a `feedback_submitted` event is
+   * tracked after it is accepted. Set automatically by the React providers.
+   */
+  analytics?: FeedbackSessionSource;
 }
 
 /**

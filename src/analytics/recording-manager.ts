@@ -1,7 +1,8 @@
 import type { record as rrwebRecord } from "@rrweb/record";
 import type { eventWithTime } from "@rrweb/types";
 import type { SessionManager } from "./session-manager";
-import { compressToBase64, estimateStringSize } from "./compression";
+import { compressToBase64 } from "./compression";
+import { MAX_POST_BYTES, postJson } from "./transport";
 
 // Type for the stop function returned by rrweb's record()
 type StopRecordingFn = (() => void) | undefined;
@@ -50,6 +51,12 @@ interface RecordingChunk {
   isLast: boolean;
 }
 
+interface EncodedPart {
+  events: eventWithTime[];
+  /** Base64 of the gzip-compressed (or, without CompressionStream, plain) JSON */
+  data: string;
+}
+
 interface RecordingChunkResponse {
   success: boolean;
   chunkIndex: number;
@@ -63,6 +70,7 @@ interface RecordingChunkResponse {
 const DEFAULT_CHUNK_SIZE = 100; // events per chunk
 const DEFAULT_FLUSH_INTERVAL = 30000; // 30 seconds
 const MAX_EVENTS_BUFFER = 500; // Maximum events to hold before force flush
+const CHUNK_ENVELOPE_RESERVE_BYTES = 1024; // Room for the chunk's other fields
 
 // ============================================================================
 // RECORDING MANAGER
@@ -79,7 +87,11 @@ export class RecordingManager {
   private stopFn: StopRecordingFn = undefined;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private isRecording: boolean = false;
-  private isFlushing: boolean = false;
+  private inFlight: Promise<void> | null = null;
+  private nextFlush: Promise<void> | null = null;
+  private pendingIsLast: boolean = false;
+  /** A final chunk failed to upload; the retry must still be marked last */
+  private finalPending: boolean = false;
   private destroyed: boolean = false;
   private recordingStartTime: number = 0;
   private maxDurationMs: number;
@@ -281,14 +293,44 @@ export class RecordingManager {
   }
 
   /**
-   * Flushes events to the server
+   * Flushes buffered events to the server.
+   *
+   * When an upload is already in flight, this waits for it and then uploads
+   * what was buffered meanwhile, so the promise resolves once every event
+   * buffered before the call has been uploaded (or kept for a retry). Never
+   * rejects: failures go to onError.
    */
-  async flush(isLast: boolean = false): Promise<void> {
-    if (this.destroyed || this.isFlushing || this.events.length === 0) {
-      return;
+  flush(isLast: boolean = false): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
+    return this.requestFlush(isLast);
+  }
+
+  private requestFlush(isLast: boolean): Promise<void> {
+    if (this.inFlight) {
+      if (isLast) this.pendingIsLast = true;
+      if (!this.nextFlush) {
+        this.nextFlush = this.inFlight.then(() => {
+          this.nextFlush = null;
+          const last = this.pendingIsLast;
+          this.pendingIsLast = false;
+          return this.requestFlush(last);
+        });
+      }
+      return this.nextFlush;
     }
 
-    this.isFlushing = true;
+    if (this.events.length === 0) return Promise.resolve();
+
+    this.inFlight = this.uploadBuffered(isLast).finally(() => {
+      this.inFlight = null;
+    });
+    return this.inFlight;
+  }
+
+  private async uploadBuffered(requestedLast: boolean): Promise<void> {
+    const isLast = requestedLast || this.finalPending;
+    // One session for every part of this drain, even if it rolls over meanwhile
+    const sessionId = this.config.sessionManager.getSessionId();
 
     // Take events from buffer
     const eventsToSend = [...this.events];
@@ -298,68 +340,109 @@ export class RecordingManager {
     const chunkEndTime = Date.now();
     this.startTime = chunkEndTime;
 
+    let parts: EncodedPart[];
     try {
-      // Serialize events
-      const serialized = JSON.stringify(eventsToSend);
+      parts = await this.encode(eventsToSend);
+    } catch (error) {
+      this.log("Failed to encode chunk:", error);
+      this.events = [...eventsToSend, ...this.events];
+      this.startTime = chunkStartTime;
+      if (isLast) this.finalPending = true;
+      this.config.onError(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
 
-      // Compress events
-      const compressed = await compressToBase64(serialized);
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const first = i === 0;
+      const last = i === parts.length - 1;
+      const startTime = first ? chunkStartTime : part.events[0].timestamp;
 
       const chunk: RecordingChunk = {
-        sessionId: this.config.sessionManager.getSessionId(),
+        sessionId,
         chunkIndex: this.chunkIndex,
-        events: compressed,
-        eventCount: eventsToSend.length,
-        startTime: chunkStartTime,
-        endTime: chunkEndTime,
-        isLast,
+        events: part.data,
+        eventCount: part.events.length,
+        startTime,
+        endTime: last ? chunkEndTime : part.events[part.events.length - 1].timestamp,
+        isLast: isLast && last,
       };
 
-      await this.uploadChunk(chunk);
+      try {
+        await this.uploadChunk(chunk);
+      } catch (error) {
+        this.log("Failed to flush chunk:", error);
+        // Re-add this part and the ones not sent yet to the buffer for retry
+        const unsent = parts.slice(i).flatMap((p) => p.events);
+        this.events = [...unsent, ...this.events];
+        this.startTime = startTime;
+        if (isLast) this.finalPending = true;
+        this.config.onError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
 
       this.chunkIndex++;
+      if (chunk.isLast) this.finalPending = false;
       this.log(
         `Chunk ${chunk.chunkIndex} uploaded:`,
-        eventsToSend.length,
+        part.events.length,
         "events,",
-        Math.round(estimateStringSize(serialized) / 1024),
-        "KB uncompressed"
+        Math.round(part.data.length / 1024),
+        "KB encoded"
       );
-    } catch (error) {
-      this.log("Failed to flush chunk:", error);
-      // Re-add events to buffer for retry (at the beginning)
-      this.events = [...eventsToSend, ...this.events];
-      this.config.onError(error instanceof Error ? error : new Error(String(error)));
-    } finally {
-      this.isFlushing = false;
     }
+  }
+
+  /**
+   * Compresses events into parts that each fit in one upload, halving a
+   * part that is too big. A single event too big on its own is dropped and
+   * reported through onError.
+   */
+  private async encode(events: eventWithTime[]): Promise<EncodedPart[]> {
+    if (events.length === 0) return [];
+
+    const data = await compressToBase64(JSON.stringify(events));
+    if (data.length + CHUNK_ENVELOPE_RESERVE_BYTES <= MAX_POST_BYTES) {
+      return [{ events, data }];
+    }
+
+    if (events.length === 1) {
+      this.log("Dropping a recording event too large to upload:", data.length, "bytes encoded");
+      this.config.onError(
+        new Error(
+          `Dropped a recording event of ${Math.round(data.length / 1024)} KB encoded, larger than the upload limit`
+        )
+      );
+      return [];
+    }
+
+    const mid = Math.ceil(events.length / 2);
+    const head = await this.encode(events.slice(0, mid));
+    const tail = await this.encode(events.slice(mid));
+    return [...head, ...tail];
   }
 
   /**
    * Uploads a chunk to the server
    */
   private async uploadChunk(chunk: RecordingChunk): Promise<void> {
-    const response = await fetch(
+    // keepalive only when small: a larger keepalive request is rejected
+    const response = await postJson(
       `${this.config.baseUrl}/api/v1/analytics/recordings`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": this.config.apiKey,
-        },
-        body: JSON.stringify(chunk),
-        keepalive: true,
-      }
+      this.config.apiKey,
+      JSON.stringify(chunk),
+      { keepalive: true }
     );
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(
-        `HTTP ${response.status}: ${(errorData as { error?: string }).error || response.statusText}`
-      );
+      const errorData = (response.data ?? {}) as { error?: string };
+      throw new Error(`HTTP ${response.status}: ${errorData.error || response.statusText}`);
     }
 
-    const data: RecordingChunkResponse = await response.json();
+    const data = response.data as RecordingChunkResponse | null;
+    if (!data || typeof data !== "object") {
+      throw new Error("Invalid response uploading recording chunk (not JSON)");
+    }
 
     if (!data.success) {
       throw new Error(data.error || "Unknown error uploading recording chunk");
@@ -367,12 +450,10 @@ export class RecordingManager {
   }
 
   /**
-   * Destroys the recording manager
+   * Destroys the recording manager, uploading what is still buffered
    */
   destroy(): void {
     if (this.destroyed) return;
-
-    this.destroyed = true;
 
     if (this.isRecording) {
       // Stop recording synchronously
@@ -382,51 +463,14 @@ export class RecordingManager {
       }
       this.stopFlushTimer();
 
-      // Try to send final chunk via sendBeacon
-      if (this.events.length > 0) {
-        this.sendBeaconFlush();
-      }
+      // Final upload, compressed and split like any other. It runs on after
+      // destroy; on a real page unload the browser may cancel it.
+      void this.requestFlush(true);
     }
 
+    this.destroyed = true;
+    this.isRecording = false;
     this.log("Recording manager destroyed");
-  }
-
-  /**
-   * Synchronous flush using fetch with keepalive for use in unload handlers
-   * Uses fetch instead of sendBeacon to support custom headers (keeps API key secure)
-   */
-  private sendBeaconFlush(): void {
-    try {
-      const serialized = JSON.stringify(this.events);
-
-      // Can't do async compression in unload, send uncompressed
-      const chunk: RecordingChunk = {
-        sessionId: this.config.sessionManager.getSessionId(),
-        chunkIndex: this.chunkIndex,
-        events: btoa(unescape(encodeURIComponent(serialized))), // Simple base64
-        eventCount: this.events.length,
-        startTime: this.startTime,
-        endTime: Date.now(),
-        isLast: true,
-      };
-
-      // Use fetch with keepalive instead of sendBeacon to support headers
-      fetch(`${this.config.baseUrl}/api/v1/analytics/recordings`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": this.config.apiKey,
-        },
-        body: JSON.stringify(chunk),
-        keepalive: true,
-      }).catch(() => {
-        // Silently fail - this is a best-effort send during page unload
-      });
-
-      this.log("Final chunk sent via keepalive fetch");
-    } catch (error) {
-      this.log("Beacon flush failed:", error);
-    }
   }
 
   /**

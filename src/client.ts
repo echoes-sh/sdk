@@ -8,10 +8,18 @@ import {
   RateParams,
   RateResult,
   RatingExperimentRef,
+  FeedbackSessionSource,
+  FeedbackSessionContext,
 } from "./types";
 
 const DEFAULT_BASE_URL = "https://echoes.sh";
 const DEFAULT_TIMEOUT = 10000;
+
+/** How long feedback waits for pending analytics events before it is sent */
+const ANALYTICS_FLUSH_TIMEOUT = 2000;
+
+/** Custom analytics event tracked once a feedback is accepted */
+export const FEEDBACK_SUBMITTED_EVENT = "feedback_submitted";
 
 /** Limits from the contract (echoes-v2 docs/ratings-and-experiments.md) */
 const SUBJECT_TYPE_PATTERN = /^[a-z0-9_.-]{1,50}$/;
@@ -97,7 +105,10 @@ export class Echoes {
   private config: Required<
     Pick<EchoesConfig, "apiKey" | "baseUrl" | "timeout" | "debug">
   > &
-    Pick<EchoesConfig, "defaultUserIdentifier" | "defaultMetadata" | "experimentClient">;
+    Pick<
+      EchoesConfig,
+      "defaultUserIdentifier" | "defaultMetadata" | "experimentClient" | "analytics"
+    >;
 
   constructor(config: EchoesConfig) {
     if (!config.apiKey) {
@@ -122,6 +133,7 @@ export class Echoes {
       defaultUserIdentifier: config.defaultUserIdentifier,
       defaultMetadata: config.defaultMetadata,
       experimentClient: config.experimentClient,
+      analytics: config.analytics,
     };
 
     this.log("Echoes client initialized");
@@ -167,6 +179,11 @@ export class Echoes {
       }
     }
 
+    // Link the feedback to the analytics session it was written in
+    const session = this.sessionContext();
+    if (session) metadata._session = session;
+
+    // Built before waiting on analytics, so it holds what was validated
     const payload = {
       category: params.category,
       message: params.message,
@@ -174,11 +191,30 @@ export class Echoes {
       metadata,
     };
 
+    if (session) await this.flushAnalytics();
+
     this.log("Sending feedback:", payload);
 
-    const data = await this.post("/api/v1/feedback", payload);
+    const data = (await this.post("/api/v1/feedback", payload)) as FeedbackResponse;
     this.log("Feedback submitted successfully:", data);
-    return data as FeedbackResponse;
+
+    // Only mark the session the feedback names: if it rolled over meanwhile,
+    // the marker would land in a different journey
+    if (
+      session &&
+      data.success &&
+      typeof data.feedbackId === "string" &&
+      this.sessionContext()?.sessionId === session.sessionId
+    ) {
+      this.trackAnalytics(FEEDBACK_SUBMITTED_EVENT, {
+        feedbackId: data.feedbackId,
+        category: payload.category,
+      });
+      // Send the marker and the last replay data now, without waiting
+      this.flushInBackground();
+    }
+
+    return data;
   }
 
   /**
@@ -333,6 +369,88 @@ export class Echoes {
    */
   getExperimentClient(): ExperimentClient | undefined {
     return this.config.experimentClient;
+  }
+
+  /**
+   * Create a new client that links feedback to an analytics session
+   *
+   * @example
+   * ```typescript
+   * const { getSessionId, getVisitorId, flush, track } = useEchoesAnalytics();
+   * const linked = echoes.withAnalytics({ getSessionId, getVisitorId, flush, track });
+   * ```
+   */
+  withAnalytics(analytics: FeedbackSessionSource): Echoes {
+    return new Echoes({
+      ...this.config,
+      analytics,
+    });
+  }
+
+  /**
+   * Get the analytics session source if configured
+   */
+  getAnalytics(): FeedbackSessionSource | undefined {
+    return this.config.analytics;
+  }
+
+  /**
+   * The analytics session to attach to feedback, if there is one
+   */
+  private sessionContext(): FeedbackSessionContext | null {
+    const analytics = this.config.analytics;
+    if (!analytics) return null;
+    try {
+      const sessionId = analytics.getSessionId();
+      if (!sessionId) return null;
+      const visitorId = analytics.getVisitorId();
+      return visitorId ? { sessionId, visitorId } : { sessionId };
+    } catch (error) {
+      this.log("Could not read the analytics session:", error);
+      return null;
+    }
+  }
+
+  /**
+   * Send pending analytics events, waiting at most ANALYTICS_FLUSH_TIMEOUT so
+   * a slow analytics endpoint never holds the feedback back. Never throws.
+   */
+  private async flushAnalytics(): Promise<void> {
+    const flush = this.config.analytics?.flush;
+    if (!flush) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => flush.call(this.config.analytics)),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ANALYTICS_FLUSH_TIMEOUT);
+        }),
+      ]);
+    } catch (error) {
+      this.log("Analytics flush failed, sending feedback anyway:", error);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private flushInBackground(): void {
+    const analytics = this.config.analytics;
+    if (!analytics?.flush) return;
+    try {
+      void Promise.resolve(analytics.flush()).catch((error: unknown) => {
+        this.log("Analytics flush after feedback failed:", error);
+      });
+    } catch (error) {
+      this.log("Analytics flush after feedback failed:", error);
+    }
+  }
+
+  private trackAnalytics(eventName: string, properties: Record<string, unknown>): void {
+    try {
+      this.config.analytics?.track?.(eventName, properties);
+    } catch (error) {
+      this.log("Could not track analytics event:", error);
+    }
   }
 
   private validateParams(params: SendFeedbackParams): void {
