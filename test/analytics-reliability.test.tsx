@@ -529,7 +529,7 @@ describe("RecordingManager", () => {
     }
   });
 
-  it("drops a single event too large to upload, reports it, and uploads the rest", async () => {
+  it("stops the replay at an event too large to upload: what came before is sent and marked last, nothing after", async () => {
     const { calls } = stubFetch();
     const onError = vi.fn();
     const rm = await started({ onError });
@@ -537,8 +537,17 @@ describe("RecordingManager", () => {
     await rm.flush();
 
     const all = (await Promise.all(calls.map(decoded))).flat();
-    expect(all.map((e) => e.data.n)).toEqual([1, 3]);
-    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/Dropped a recording event/) }));
+    expect(all.map((e) => e.data.n)).toEqual([1]);
+    expect(chunkOf(calls[calls.length - 1]).isLast).toBe(true);
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/Stopped the session replay/) })
+    );
+    expect(rm.getIsRecording()).toBe(false);
+
+    // Later events of this replay are not sent without the lost snapshot
+    play(rr({ n: 4 }));
+    await rm.flush();
+    expect((await Promise.all(calls.map(decoded))).flat().map((e) => e.data.n)).toEqual([1]);
     rm.destroy();
   });
 
