@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
+
+Feedback can now be linked to the analytics session it was written in, so the Echoes dashboard can show the user's journey and replay before they wrote. Analytics uploads are also more reliable. Apps on 1.2.x keep working unchanged.
 
 ### Added
 
@@ -19,10 +21,17 @@
 - Every part and retry of an event flush is sent under the session its events were drained from, even if the session rolls over meanwhile; a newer session still sends its own metadata.
 - `RecordingManager#flush()` called during an upload returned at once; it now waits and uploads what came in meanwhile. A failed chunk keeps its start time for the retry.
 - `RecordingManager#destroy()` sends its last chunk compressed and split like any other, instead of one uncompressed keepalive request that was refused when large.
+- Events kept from a failed upload are sent on the next flush or interval, without waiting for a new event.
+- An analytics event that can't be serialized (a `BigInt`, a cycle) is dropped and reported through `onError`; the events next to it are still sent, and `destroy()` always completes.
+- Event batches are sized with the real envelope (user id, session metadata), not a fixed allowance.
+- On unload, events are sent with a synchronous XHR when `fetch` is missing, as before.
+- A final recording chunk that fails to upload stays marked `isLast` when it is retried, and every part of one recording upload uses the same session.
+- `send()` builds the feedback before waiting on analytics, so the request and the `feedback_submitted` marker hold what was validated.
 
 ### Changed
 
 - The analytics context's `flush()` now also uploads buffered replay data. Feedback calls it before sending, so the last interactions are in the replay, and again after tracking `feedback_submitted`, without waiting. A recording failure never blocks the feedback.
+- The CDN bundle reports `version` `1.3.0`.
 
 ## 1.2.2
 
