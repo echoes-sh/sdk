@@ -26,6 +26,14 @@ export function byteLength(text: string): number {
   return unescape(encodeURIComponent(text)).length;
 }
 
+export interface PostResult {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  /** The parsed JSON body, or null when it isn't JSON */
+  data: unknown;
+}
+
 export interface PostOptions {
   /** Use keepalive when the body is small enough (for sends that may outlive the page) */
   keepalive?: boolean;
@@ -34,15 +42,18 @@ export interface PostOptions {
 }
 
 /**
- * POST a JSON body. keepalive is only used when asked for and the body is at
- * most KEEPALIVE_MAX_BYTES, since a larger keepalive request is rejected.
+ * POST a JSON body and read the JSON answer. The timeout covers the whole
+ * exchange, body included, so a response that stalls after its headers
+ * can't hang the caller. keepalive is only used when asked for and the body
+ * is at most KEEPALIVE_MAX_BYTES, since a larger keepalive request is
+ * rejected.
  */
 export async function postJson(
   url: string,
   apiKey: string,
   body: string,
   options: PostOptions = {}
-): Promise<Response> {
+): Promise<PostResult> {
   const keepalive = options.keepalive === true && byteLength(body) <= KEEPALIVE_MAX_BYTES;
   const timeoutMs = options.timeoutMs ?? UPLOAD_TIMEOUT_MS;
 
@@ -62,19 +73,50 @@ export async function postJson(
       ...(controller ? { signal: controller.signal } : {}),
     });
 
-  try {
-    if (!keepalive) return await send(false);
+  const sendOnce = async (): Promise<Response> => {
+    if (!keepalive) return send(false);
     try {
       return await send(true);
     } catch (error) {
       // The keepalive quota is shared by every in-flight keepalive request,
       // so a small body can still be refused: send it again without.
       if (error instanceof Error && error.name === "AbortError") throw error;
-      return await send(false);
+      return send(false);
     }
+  };
+
+  try {
+    const response = await sendOnce();
+    const read = response.json().catch(() => null);
+    const data = controller ? await untilAborted(read, controller.signal, response) : await read;
+    return { ok: response.ok, status: response.status, statusText: response.statusText, data };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Rejects with an AbortError when `signal` aborts before `promise` settles */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal, response: Response): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      response.body?.cancel().catch(() => {});
+      const error = new Error("The upload timed out while reading the response");
+      error.name = "AbortError";
+      reject(error);
+    };
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
 }
 
 /**

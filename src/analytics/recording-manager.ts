@@ -426,13 +426,14 @@ export class RecordingManager {
     );
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(
-        `HTTP ${response.status}: ${(errorData as { error?: string }).error || response.statusText}`
-      );
+      const errorData = (response.data ?? {}) as { error?: string };
+      throw new Error(`HTTP ${response.status}: ${errorData.error || response.statusText}`);
     }
 
-    const data: RecordingChunkResponse = await response.json();
+    const data = response.data as RecordingChunkResponse | null;
+    if (!data || typeof data !== "object") {
+      throw new Error("Invalid response uploading recording chunk (not JSON)");
+    }
 
     if (!data.success) {
       throw new Error(data.error || "Unknown error uploading recording chunk");

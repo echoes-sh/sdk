@@ -110,6 +110,29 @@ describe("postJson()", () => {
     expect(calls[0].keepalive).toBe(false);
   });
 
+  it("aborts when the headers arrive but the body stalls past the timeout", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new ReadableStream({ start() {} }), { status: 200 }))
+    );
+    const pending = postJson(eventsUrl, API_KEY, "{}", { timeoutMs: 1000 });
+    const assertion = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+  });
+
+  it("returns the parsed JSON, or null when the body isn't JSON", async () => {
+    stubFetch(() => new Response(JSON.stringify({ success: true }), { status: 201 }));
+    await expect(postJson(eventsUrl, API_KEY, "{}")).resolves.toMatchObject({
+      ok: true,
+      status: 201,
+      data: { success: true },
+    });
+    stubFetch(() => new Response("<html>bad gateway</html>", { status: 502 }));
+    await expect(postJson(eventsUrl, API_KEY, "{}")).resolves.toMatchObject({ ok: false, data: null });
+  });
+
   it("aborts a request that hangs past the timeout", async () => {
     vi.useFakeTimers();
     vi.stubGlobal(
@@ -235,6 +258,70 @@ describe("EventBatcher", () => {
 
     expect(eventsIn(calls[0])).toHaveLength(500);
     expect(b.getQueueSize()).toBe(100);
+    b.destroy();
+  });
+
+  it("sends every part of a split flush under the session the events were drained from", async () => {
+    const releases: Array<() => void> = [];
+    const { calls } = stubFetch(
+      (call) => new Promise<Response>((resolve) => releases.push(() => resolve(defaultReply(call))))
+    );
+    // A fresh session, whose first batch carries its metadata
+    sessionStorage.clear();
+    const sessionManager = new SessionManager({ timeout: 60_000 });
+    const original = sessionManager.getSessionId();
+    const marked = vi.spyOn(sessionManager, "markFirstBatchSent");
+    const b = make({ sessionManager });
+    for (let i = 0; i < 600; i++) b.add(event(`e${i}`));
+    const flushed = b.flush();
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+
+    // The session rolls over while the first part is uploading
+    vi.spyOn(sessionManager, "getSessionId").mockReturnValue("sess_new");
+    releases[0]();
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    releases[1]();
+    await flushed;
+
+    const bodies = calls.map((c) => JSON.parse(c.body) as { sessionId: string; session?: unknown });
+    expect(bodies.map((body) => body.sessionId)).toEqual([original, original]);
+    // The old session's metadata went with its first part only
+    expect(bodies[0].session).toBeDefined();
+    expect(bodies[1].session).toBeUndefined();
+    // and the new session still has to send its own
+    expect(marked).not.toHaveBeenCalled();
+    b.destroy();
+  });
+
+  it("retries failed events under their own session, and new ones under the new session", async () => {
+    vi.useFakeTimers();
+    let failing = true;
+    const { calls } = stubFetch((call) =>
+      failing ? new Response(JSON.stringify({ error: "down" }), { status: 503 }) : defaultReply(call)
+    );
+    const sessionManager = new SessionManager({ timeout: 60_000 });
+    const original = sessionManager.getSessionId();
+    const b = make({ sessionManager });
+
+    b.add(event("old"));
+    const first = b.flush();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await first;
+    expect(b.getQueueSize()).toBe(1);
+
+    failing = false;
+    vi.spyOn(sessionManager, "getSessionId").mockReturnValue("sess_new");
+    b.add(event("new"));
+    await b.flush();
+
+    const sent = calls.slice(-2).map((c) => {
+      const body = JSON.parse(c.body) as { sessionId: string; events: Array<{ name: string }> };
+      return [body.sessionId, body.events.map((e) => e.name)];
+    });
+    expect(sent).toEqual([
+      [original, ["old"]],
+      ["sess_new", ["new"]],
+    ]);
     b.destroy();
   });
 

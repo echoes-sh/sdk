@@ -96,6 +96,19 @@ describe("send() with an analytics session", () => {
     });
   });
 
+  it("skips the marker when the session rolled over while the feedback was sent", async () => {
+    const { calls } = mockFetch(accepted);
+    const ids = ["sess_1", "sess_2"];
+    const analytics = source({ getSessionId: vi.fn(() => ids.shift() ?? "sess_2") });
+    await client(analytics).bug("x");
+
+    expect((calls[0].body as { metadata: { _session: unknown } }).metadata._session).toEqual({
+      sessionId: "sess_1",
+      visitorId: "vis_1",
+    });
+    expect(analytics.track).not.toHaveBeenCalled();
+  });
+
   it("does not track anything when the feedback is refused", async () => {
     mockFetch({ status: 400, json: { error: "Message too long" } });
     const analytics = source();

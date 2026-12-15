@@ -198,7 +198,14 @@ export class Echoes {
     const data = (await this.post("/api/v1/feedback", payload)) as FeedbackResponse;
     this.log("Feedback submitted successfully:", data);
 
-    if (session && data.success && typeof data.feedbackId === "string") {
+    // Only mark the session the feedback names: if it rolled over meanwhile,
+    // the marker would land in a different journey
+    if (
+      session &&
+      data.success &&
+      typeof data.feedbackId === "string" &&
+      this.sessionContext()?.sessionId === session.sessionId
+    ) {
       this.trackAnalytics(FEEDBACK_SUBMITTED_EVENT, {
         feedbackId: data.feedbackId,
         category: params.category,
