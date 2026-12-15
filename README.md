@@ -462,6 +462,61 @@ function HelpForm({ user }) {
 
 A client created with its own `analytics` option keeps it. Without an analytics session, feedback is sent as before.
 
+### Analytics, session replay and consent
+
+`EchoesAnalyticsProvider` (React) and `EchoesAnalytics` (any page) track page views, clicks, scroll depth, errors and custom events, and record a session replay.
+
+```tsx
+// React: nothing runs, is stored or is sent while `enabled` is false.
+// Turning it from true to false opts out.
+<EchoesAnalyticsProvider config={{ apiKey: "ek_live_xxx", privacy: "strict" }} enabled={consent === "yes"}>
+  <App />
+</EchoesAnalyticsProvider>
+```
+
+```typescript
+// Without React: create it once the visitor said yes
+import { EchoesAnalytics } from "@echoessh/sdk";
+
+const analytics = new EchoesAnalytics({
+  apiKey: "ek_live_xxx",
+  privacy: "strict",
+  trackPageViews: false, // send page views yourself
+});
+analytics.pageview(entranceUrl, { timestamp: enteredAt }); // the page they came in on
+analytics.track("plan_chosen", { plan: "pro" }, { url: clickedAtUrl, timestamp: clickedAt });
+analytics.identify(user?.id ?? null);
+await analytics.flush();
+analytics.optOut(); // the visitor said no
+```
+
+Both expose `track`, `pageview`, `identify`, `getSessionId`, `getVisitorId`, `flush`, `startRecording`, `stopRecording`, `isRecording` and `optOut` (in React, through `useEchoesAnalytics()`).
+
+- **`optOut()`** stops everything at once: every listener and timer, the recorder (also one still loading), and uploads on their way. Nothing waiting is sent, and the visitor and session ids (`echoes_visitor_id` in localStorage, `echoes_session` in sessionStorage) are removed. Afterwards nothing is stored or sent. `destroy()` (or unmounting the provider) instead stops after sending what is waiting, and keeps the ids.
+- **Sessions** end after `sessionTimeout` (30 minutes) without the visitor's own input: trusted pointer, key, wheel and touch events, page views and custom events. Programmatic scrolling and what the page changes on its own don't count. Activity after that starts a new session, whose first event is its page view, and the event that woke it is kept in the new session. Session and visitor ids are UUIDs.
+- **`identify(userId | null)`**: signing in keeps the session, so a funnel through sign-up stays one session. Signing out (`null` after a user) or another user starts a new session. No user is restored from storage: until `identify()` is called on a page, events go without one. Call it once the signed-in state is known.
+- **Pages hidden or left**: pending events and replay data are sent on `visibilitychange` (hidden) and `pagehide`, with `keepalive` while the body is under 60 KB.
+
+#### Privacy options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `sanitizeUrl` | origin + path | Applied to every URL sent: events, page views, referrers, error sources, the replay's page address. The default drops the query string and hash. |
+| `privacy` | `"default"` | `"strict"` turns on `maskAllText`, `maskInputs`, `blockMedia`, `slimDOM`, `scrubAttributes` and turns off `trackClicks`, `trackErrors`, `sendPageTitle`, `sendReferrer`, `sendUtmParams`. Options you set yourself win. |
+| `maskInputs` | `true` | Masks field values in replays (input events and `value` attributes are blanked, file, checkbox and radio included). |
+| `maskAllText` | `false` | Masks every text in replays. |
+| `blockMedia` | `false` | Blocks `img, picture, video, canvas, iframe, svg image` in replays (empty boxes of their size). |
+| `slimDOM` | `false` | Leaves scripts, comments and the head's meta tags, favicon and title changes out of replays. |
+| `scrubAttributes` | `false` | Keeps only the attributes that lay out and draw the page; a link's `href` only for a same-origin stylesheet; `clip-path`/`mask` only as one `url(#fragment)`. CSS `url()`s outside the site become `none` in every style of the replay. |
+| `sendPageTitle` | `true` | `false` sends page views without their title and blanks the title in replays. |
+| `sendReferrer` | `true` | `false` sends no referrer, with page views or the session. |
+| `sendUtmParams` | `true` | `false` sends no UTM parameters with the session. |
+| `trackPageViews`, `trackClicks`, `trackScroll`, `trackErrors`, `trackVisibility` | `true` | Turn automatic tracking off one by one; `pageview()` and `track()` still work. |
+
+Strict mode still sends the custom event names, properties and identifiers you provide. Keep personal data out of those fields. Use `sanitizeUrl` for private path segments and `blockedElements` for sensitive page regions such as drawings.
+
+A replay event too large to upload (over Echoes' 768 KiB request limit even on its own) stops that session's replay, rather than sending what follows without it.
+
 #### `useFeedback()`
 
 Hook with loading and error states for sending feedback.

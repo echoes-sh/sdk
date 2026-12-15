@@ -7,6 +7,7 @@ import type {
 } from "./types";
 import {
   KEEPALIVE_MAX_BYTES,
+  abortError,
   MAX_EVENTS_PER_BATCH,
   MAX_POST_BYTES,
   byteLength,
@@ -65,7 +66,12 @@ export class EventBatcher {
   private nextFlush: Promise<void> | null = null;
   private retry: PendingGroup[] = [];
   private destroyed: boolean = false;
+  /** Opted out: nothing more is sent, and what was on its way is cancelled */
+  private aborted: boolean = false;
+  private abortController: AbortController | null =
+    typeof AbortController !== "undefined" ? new AbortController() : null;
   private removeUnloadHandlers: (() => void) | null = null;
+  private stopListeningToSession: (() => void) | null = null;
 
   constructor(config: EventBatcherConfig) {
     this.config = {
@@ -75,6 +81,22 @@ export class EventBatcher {
 
     this.startTimer();
     this.setupUnloadHandler();
+    // A new session (after a pause, a sign-out): what was queued is sent
+    // under the session it happened in
+    this.stopListeningToSession = config.sessionManager.onSessionChange({
+      before: () => this.seal(),
+    });
+  }
+
+  /**
+   * Sets the queued events aside under the current session and sends them,
+   * so events added afterwards go under the next session.
+   */
+  seal(): void {
+    if (this.destroyed || this.queue.length === 0) return;
+    this.retry.push({ context: this.captureContext(), events: this.queue });
+    this.queue = [];
+    void this.flush();
   }
 
   /**
@@ -182,11 +204,14 @@ export class EventBatcher {
         try {
           await this.sendBatch(context, batches[i]);
         } catch (error) {
+          if (this.aborted) return;
           this.log("Flush failed, requeueing events:", error);
           // Keep this batch and everything after it, each under its own session
           this.keepForRetry([
             { context, events: batches.slice(i).flat() },
             ...groups.slice(g + 1),
+            // A session change can seal additional events while sendBatch awaits.
+            ...this.retry,
           ]);
           this.reportError(error);
           return;
@@ -290,6 +315,7 @@ export class EventBatcher {
    * Sends with keepalive while the bodies fit the browser's keepalive quota.
    */
   private flushSync(): void {
+    if (this.aborted) return;
     const groups = this.drain();
 
     let keepaliveBytes = 0;
@@ -337,6 +363,7 @@ export class EventBatcher {
     events: TrackingEvent[],
     attempt: number = 1
   ): Promise<void> {
+    if (this.aborted) throw abortError();
     const withMetadata = context.session !== undefined;
     const body = JSON.stringify(this.payload(context, events));
 
@@ -348,7 +375,7 @@ export class EventBatcher {
         `${this.config.baseUrl}/api/v1/analytics/events`,
         this.config.apiKey,
         body,
-        { keepalive: true }
+        { keepalive: true, signal: this.abortController?.signal }
       );
 
       if (!response.ok) {
@@ -368,9 +395,10 @@ export class EventBatcher {
         throw new Error(data?.error || "Unknown error");
       }
     } catch (error) {
-      if (attempt < MAX_RETRY_ATTEMPTS) {
+      if (attempt < MAX_RETRY_ATTEMPTS && !this.aborted) {
         this.log(`Retry attempt ${attempt + 1}/${MAX_RETRY_ATTEMPTS}`);
         await this.delay(RETRY_DELAY_MS * attempt);
+        if (this.aborted) throw abortError();
         return this.sendBatch(context, events, attempt + 1);
       }
       throw error;
@@ -396,6 +424,7 @@ export class EventBatcher {
       postJson(`${this.config.baseUrl}/api/v1/analytics/events`, this.config.apiKey, body, {
         keepalive,
         timeoutMs: 0,
+        signal: this.abortController?.signal,
       })
         .then((response) => {
           if (response.ok && withMetadata) this.metadataSent(context);
@@ -436,7 +465,17 @@ export class EventBatcher {
    * Helper to create a delay
    */
   private delay(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    // Ends early on opt-out, so nothing waits on a cancelled retry
+    return new Promise((resolve) => {
+      const signal = this.abortController?.signal;
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal?.addEventListener("abort", done, { once: true });
+    });
   }
 
   /**
@@ -458,6 +497,8 @@ export class EventBatcher {
     }
     this.removeUnloadHandlers?.();
     this.removeUnloadHandlers = null;
+    this.stopListeningToSession?.();
+    this.stopListeningToSession = null;
 
     // Final flush, before marking destroyed (flush and add stop working after)
     try {
@@ -465,6 +506,28 @@ export class EventBatcher {
     } finally {
       this.destroyed = true;
     }
+  }
+
+  /**
+   * Stops at once without sending anything more (opt-out): the timer and
+   * listeners are removed, queued events are dropped and uploads on their way
+   * are cancelled.
+   */
+  abort(): void {
+    if (this.aborted) return;
+    this.aborted = true;
+    this.destroyed = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.removeUnloadHandlers?.();
+    this.removeUnloadHandlers = null;
+    this.stopListeningToSession?.();
+    this.stopListeningToSession = null;
+    this.queue = [];
+    this.retry = [];
+    this.abortController?.abort();
   }
 
   /**

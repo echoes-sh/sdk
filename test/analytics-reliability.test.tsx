@@ -244,6 +244,31 @@ describe("EventBatcher", () => {
     b.destroy();
   });
 
+  it("keeps events sealed during a failed upload under their original session", async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const { calls } = stubFetch((call) =>
+      ++attempts <= 3 ? new Response("{}", { status: 503 }) : defaultReply(call)
+    );
+    const sessionManager = new SessionManager({ timeout: 60_000 });
+    const original = sessionManager.getSessionId();
+    const b = make({ sessionManager });
+    b.add(event("first"));
+    const first = b.flush();
+    b.add(event("sealed"));
+    b.seal();
+    vi.spyOn(sessionManager, "getSessionId").mockReturnValue("sess_new");
+    b.add(event("next"));
+    await vi.advanceTimersByTimeAsync(5000);
+    await first;
+    await b.flush();
+    b.destroy();
+
+    const sent = calls.slice(3);
+    expect(sent.flatMap(eventsIn).map((e) => e.name)).toEqual(["first", "sealed", "next"]);
+    expect(sent.map((c) => JSON.parse(c.body).sessionId)).toEqual([original, original, "sess_new"]);
+  });
+
   it("keeps the unsent batches for a retry when one fails", async () => {
     vi.useFakeTimers();
     let n = 0;
@@ -529,7 +554,7 @@ describe("RecordingManager", () => {
     }
   });
 
-  it("drops a single event too large to upload, reports it, and uploads the rest", async () => {
+  it("stops the replay at an event too large to upload: what came before is sent and marked last, nothing after", async () => {
     const { calls } = stubFetch();
     const onError = vi.fn();
     const rm = await started({ onError });
@@ -537,8 +562,17 @@ describe("RecordingManager", () => {
     await rm.flush();
 
     const all = (await Promise.all(calls.map(decoded))).flat();
-    expect(all.map((e) => e.data.n)).toEqual([1, 3]);
-    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/Dropped a recording event/) }));
+    expect(all.map((e) => e.data.n)).toEqual([1]);
+    expect(chunkOf(calls[calls.length - 1]).isLast).toBe(true);
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/Stopped the session replay/) })
+    );
+    expect(rm.getIsRecording()).toBe(false);
+
+    // Later events of this replay are not sent without the lost snapshot
+    play(rr({ n: 4 }));
+    await rm.flush();
+    expect((await Promise.all(calls.map(decoded))).flat().map((e) => e.data.n)).toEqual([1]);
     rm.destroy();
   });
 

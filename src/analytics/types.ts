@@ -62,14 +62,23 @@ export interface AnalyticsConfig {
   trackErrors?: boolean;
 
   /**
+   * Track page visibility changes (tab hidden/shown, time on page)
+   * @default true
+   */
+  trackVisibility?: boolean;
+
+  /**
    * Enable session recording (requires Pro plan)
-   * @default false
+   * @default true
    */
   enableRecording?: boolean;
 
   /**
-   * Session timeout in milliseconds (default 30 minutes)
-   * @default 1800000
+   * A session ends after this long without the visitor's own input (trusted
+   * pointer, key, wheel and touch events), page views or custom events.
+   * Activity after that starts a new session. Programmatic scrolling and
+   * changes the page makes on its own don't count.
+   * @default 1800000 (30 minutes)
    */
   sessionTimeout?: number;
 
@@ -146,6 +155,66 @@ export interface AnalyticsConfig {
    * @default 50
    */
   rageClickRadius?: number;
+
+  /**
+   * A privacy preset. `"strict"` sets `maskAllText`, `maskInputs`,
+   * `blockMedia`, `slimDOM` and `scrubAttributes` to true and
+   * `trackClicks`, `trackErrors`, `sendPageTitle`, `sendReferrer` and `sendUtmParams` to false. Options you
+   * set yourself win over the preset.
+   * @default "default"
+   */
+  privacy?: "default" | "strict";
+
+  /**
+   * Applied to every URL the SDK sends: event and page view URLs, referrers,
+   * error sources and the replay's page address. Return a string.
+   * @default origin + path, without the query string or hash
+   */
+  sanitizeUrl?: (url: string) => string;
+
+  /**
+   * Send page titles with page views (`false` also blanks the title's text in
+   * replays)
+   * @default true
+   */
+  sendPageTitle?: boolean;
+
+  /**
+   * Send referrers (with page views and the session's metadata)
+   * @default true
+   */
+  sendReferrer?: boolean;
+
+  /**
+   * Send the landing URL's UTM parameters with the session's metadata
+   * @default true
+   */
+  sendUtmParams?: boolean;
+
+  /**
+   * Block pictures, video, canvases and iframes in replays (`img, picture,
+   * video, canvas, iframe, svg image`): they show as empty boxes of their size
+   * @default false
+   */
+  blockMedia?: boolean;
+
+  /**
+   * Leave scripts, comments and the head's meta tags, favicon and title
+   * changes out of replays (rrweb `slimDOMOptions: "all"`)
+   * @default false
+   */
+  slimDOM?: boolean;
+
+  /**
+   * Keep only the attributes that lay out and draw the page in replays
+   * (`class`, `style`, `id`, `role`, sizes, SVG geometry…): links, labels,
+   * alts, titles, tooltips and `data-*` are dropped. A link's `href` is kept
+   * only for a same-origin stylesheet, `clip-path`/`mask` only when the whole
+   * value is one `url(#fragment)`. CSS `url()`s pointing outside the site are
+   * replaced with `none` everywhere in the replay's styles.
+   * @default false
+   */
+  scrubAttributes?: boolean;
 
   /**
    * Enable debug logging
@@ -345,14 +414,16 @@ export interface RecordingChunkResponse {
  */
 export interface AnalyticsContextValue {
   /**
-   * Track a custom event
+   * Track a custom event. `options.url`/`options.timestamp` keep where and
+   * when it happened when it is tracked later.
    */
-  track: (eventName: string, properties?: Record<string, unknown>) => void;
+  track: (eventName: string, properties?: Record<string, unknown>, options?: AnalyticsTrackOptions) => void;
 
   /**
-   * Identify the current user
+   * Identify the current user, or `null` once signed out. Signing in keeps
+   * the session; signing out or another user starts a new one.
    */
-  identify: (userId: string, traits?: Record<string, unknown>) => void;
+  identify(userId: string | null, traits?: Record<string, unknown>): void;
 
   /**
    * Get the current session ID
@@ -383,4 +454,45 @@ export interface AnalyticsContextValue {
    * Send pending events and buffered replay data immediately
    */
   flush: () => Promise<void>;
+
+  /**
+   * Track a page view, of the current page or of `url` (such as the
+   * entrance page, captured before the SDK loaded)
+   */
+  pageview?: (url?: string, options?: PageViewOptions) => void;
+
+  /**
+   * Stop everything at once (the visitor said no): listeners, timers, the
+   * recorder and uploads on their way stop, nothing waiting is sent, and the
+   * visitor and session ids are removed from the browser
+   */
+  optOut?: () => void;
+}
+
+/**
+ * What useEchoesAnalytics() returns: the context, with the members added in
+ * 1.3.1 always there (they are optional in AnalyticsContextValue only so
+ * values built by apps, such as test mocks, keep compiling)
+ */
+export type AnalyticsControls = AnalyticsContextValue &
+  Required<Pick<AnalyticsContextValue, "pageview" | "optOut">>;
+
+/**
+ * Options for a custom event
+ */
+export interface AnalyticsTrackOptions {
+  /** Where it happened, if not the current page (sanitized like any URL) */
+  url?: string;
+  /** When it happened (Unix ms), if not now */
+  timestamp?: number;
+}
+
+/**
+ * Options for a page view tracked by hand
+ */
+export interface PageViewOptions {
+  /** When the page was shown (Unix ms), if earlier than now */
+  timestamp?: number;
+  /** The page title (sent unless `sendPageTitle` is false) */
+  title?: string;
 }
