@@ -244,6 +244,31 @@ describe("EventBatcher", () => {
     b.destroy();
   });
 
+  it("keeps events sealed during a failed upload under their original session", async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    const { calls } = stubFetch((call) =>
+      ++attempts <= 3 ? new Response("{}", { status: 503 }) : defaultReply(call)
+    );
+    const sessionManager = new SessionManager({ timeout: 60_000 });
+    const original = sessionManager.getSessionId();
+    const b = make({ sessionManager });
+    b.add(event("first"));
+    const first = b.flush();
+    b.add(event("sealed"));
+    b.seal();
+    vi.spyOn(sessionManager, "getSessionId").mockReturnValue("sess_new");
+    b.add(event("next"));
+    await vi.advanceTimersByTimeAsync(5000);
+    await first;
+    await b.flush();
+    b.destroy();
+
+    const sent = calls.slice(3);
+    expect(sent.flatMap(eventsIn).map((e) => e.name)).toEqual(["first", "sealed", "next"]);
+    expect(sent.map((c) => JSON.parse(c.body).sessionId)).toEqual([original, original, "sess_new"]);
+  });
+
   it("keeps the unsent batches for a retry when one fails", async () => {
     vi.useFakeTimers();
     let n = 0;

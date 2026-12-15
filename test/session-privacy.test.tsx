@@ -286,6 +286,22 @@ describe("optOut()", () => {
 // ---------------------------------------------------------------------------
 
 describe("URLs", () => {
+  it("counts query and fragment navigation without sending either value", async () => {
+    vi.useFakeTimers();
+    const { calls } = stubFetch();
+    window.history.replaceState(null, "", "/search?q=original");
+    const analytics = new EchoesAnalytics({ ...quiet, trackPageViews: true });
+    for (const url of ["/search?q=secret", "/search?q=secret#private", "/search?q=secret#private"]) {
+      window.history.pushState(null, "", url);
+      await vi.advanceTimersByTimeAsync(150);
+    }
+    await analytics.flush();
+    analytics.destroy();
+    const pages = batches(calls).flatMap((b) => b.events).filter((e) => e.type === "pageview");
+    expect(pages.map((e) => e.url)).toEqual(Array(3).fill(window.location.origin + "/search"));
+    expect(calls.map((c) => c.body).join("")).not.toMatch(/secret|private|original/);
+  });
+
   it("sends event, page view and referrer URLs without the query string or hash", async () => {
     const { calls } = stubFetch();
     window.history.replaceState(null, "", "/reset?token=secret#me@example.com");

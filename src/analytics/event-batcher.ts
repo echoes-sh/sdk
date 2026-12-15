@@ -210,6 +210,8 @@ export class EventBatcher {
           this.keepForRetry([
             { context, events: batches.slice(i).flat() },
             ...groups.slice(g + 1),
+            // A session change can seal additional events while sendBatch awaits.
+            ...this.retry,
           ]);
           this.reportError(error);
           return;

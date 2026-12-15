@@ -621,6 +621,8 @@ interface PageViewTrackerConfig extends BaseTrackerConfig {
  * Works with Next.js App Router via MutationObserver or history API
  */
 export class PageViewTracker extends BaseTracker {
+  /** For navigation detection only. Never sent, including as a referrer. */
+  private lastLocation = "";
   /** The last page sent, sanitized */
   private lastUrl: string = "";
   private lastTitle: string = "";
@@ -724,7 +726,7 @@ export class PageViewTracker extends BaseTracker {
     if (this.navigationTimer) clearTimeout(this.navigationTimer);
     this.navigationTimer = setTimeout(() => {
       this.navigationTimer = null;
-      if (this.sanitizeUrl(window.location.href) !== this.lastUrl) {
+      if (window.location.href !== this.lastLocation) {
         this.trackPageView();
       }
     }, 100);
@@ -773,6 +775,7 @@ export class PageViewTracker extends BaseTracker {
       ...(this.sendReferrer && referrer ? { referrer } : {}),
     });
 
+    this.lastLocation = typeof window !== "undefined" ? window.location.href : "";
     this.lastUrl = url;
     this.lastTitle = typeof document !== "undefined" ? document.title : title;
     this.pageStartTime = Date.now();
