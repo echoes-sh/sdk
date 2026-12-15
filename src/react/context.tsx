@@ -5,6 +5,7 @@ import {
   type ReactNode,
 } from "react";
 import { Echoes, type EchoesConfig } from "../index";
+import { AnalyticsContext } from "./analytics-provider";
 
 interface EchoesContextValue {
   client: Echoes;
@@ -54,6 +55,10 @@ export function EchoesProvider({ config, children }: EchoesProviderProps) {
 /**
  * Hook to access the Echoes client
  *
+ * Inside an `EchoesAnalyticsProvider` too (in either order), the client links
+ * each feedback to the current analytics session, unless it was given its own
+ * `analytics` source.
+ *
  * @example
  * ```tsx
  * import { useEchoes } from "@echoessh/sdk/react";
@@ -71,10 +76,17 @@ export function EchoesProvider({ config, children }: EchoesProviderProps) {
  */
 export function useEchoes(): Echoes {
   const context = useContext(EchoesContext);
+  const analytics = useContext(AnalyticsContext);
+  const client = context?.client ?? null;
 
-  if (!context) {
+  const linked = useMemo(() => {
+    if (!client || !analytics || client.getAnalytics()) return client;
+    return client.withAnalytics(analytics);
+  }, [client, analytics]);
+
+  if (!linked) {
     throw new Error("useEchoes must be used within an EchoesProvider");
   }
 
-  return context.client;
+  return linked;
 }

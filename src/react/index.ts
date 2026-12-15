@@ -47,6 +47,8 @@ export type {
   FeedbackCategory,
   SendFeedbackParams,
   FeedbackResponse,
+  FeedbackSessionSource,
+  FeedbackSessionContext,
   RatingSubject,
   RatingStars,
   RatingExperimentRef,

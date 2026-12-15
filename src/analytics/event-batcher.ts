@@ -33,7 +33,8 @@ export class EventBatcher {
   private queue: TrackingEvent[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private config: EventBatcherConfig;
-  private isFlushing: boolean = false;
+  private inFlight: Promise<void> | null = null;
+  private nextFlush: Promise<void> | null = null;
   private retryQueue: TrackingEvent[] = [];
   private destroyed: boolean = false;
 
@@ -97,13 +98,35 @@ export class EventBatcher {
   }
 
   /**
-   * Flushes the queue asynchronously
+   * Flushes the queue asynchronously.
+   *
+   * When a flush is already in flight, this waits for it and then sends what
+   * was queued meanwhile, so the promise resolves once every event queued
+   * before the call has been sent (or kept for a retry, if sending failed).
+   * Calls made during the same in-flight flush share one follow-up flush.
    */
-  async flush(): Promise<void> {
-    if (this.destroyed || this.isFlushing || this.queue.length === 0) return;
+  flush(): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
 
-    this.isFlushing = true;
+    if (this.inFlight) {
+      if (!this.nextFlush) {
+        this.nextFlush = this.inFlight.then(() => {
+          this.nextFlush = null;
+          return this.flush();
+        });
+      }
+      return this.nextFlush;
+    }
 
+    if (this.queue.length === 0) return Promise.resolve();
+
+    this.inFlight = this.flushQueue().finally(() => {
+      this.inFlight = null;
+    });
+    return this.inFlight;
+  }
+
+  private async flushQueue(): Promise<void> {
     // Take all events from queue
     const events = [...this.queue];
     this.queue = [];
@@ -121,8 +144,6 @@ export class EventBatcher {
       // Requeue events for retry (limit to avoid infinite growth)
       this.retryQueue = events.slice(0, this.config.batchSize * 3);
       this.config.onError?.(error instanceof Error ? error : new Error(String(error)));
-    } finally {
-      this.isFlushing = false;
     }
   }
 

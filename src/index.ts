@@ -1,5 +1,5 @@
 // Core client
-export { Echoes, createEchoes } from "./client";
+export { Echoes, createEchoes, FEEDBACK_SUBMITTED_EVENT } from "./client";
 
 // Types
 export type {
@@ -9,6 +9,8 @@ export type {
   FeedbackResponse,
   FeedbackSuccessResponse,
   FeedbackErrorResponse,
+  FeedbackSessionSource,
+  FeedbackSessionContext,
   RatingSubject,
   RatingStars,
   RatingExperimentRef,

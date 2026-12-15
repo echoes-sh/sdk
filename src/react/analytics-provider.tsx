@@ -25,7 +25,8 @@ import type { AnalyticsConfig, AnalyticsContextValue } from "../analytics/types"
 // CONTEXT
 // ============================================================================
 
-const AnalyticsContext = createContext<AnalyticsContextValue | null>(null);
+/** @internal Read by EchoesProvider's useEchoes() to link feedback to the session */
+export const AnalyticsContext = createContext<AnalyticsContextValue | null>(null);
 
 // ============================================================================
 // PROVIDER PROPS

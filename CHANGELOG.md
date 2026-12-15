@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Feedback linked to the user's journey.** When the client has an analytics session, each feedback carries `metadata._session` (`{ sessionId, visitorId }`), so the Echoes dashboard can show what the user did before writing it.
+  - Pending analytics events are flushed before the feedback is sent, waiting at most 2 seconds. A failed or slow flush never blocks the feedback.
+  - Once the feedback is accepted, a `feedback_submitted` custom event (`{ feedbackId, category }`) is tracked. The name is exported as `FEEDBACK_SUBMITTED_EVENT`.
+  - In React, `useEchoes()` (and so `useFeedback()` and `<FeedbackWidget>`) links the client to `EchoesAnalyticsProvider` automatically when both providers are mounted, in either order. A client given its own `analytics` option keeps it.
+  - Outside React: the `analytics` option on `EchoesConfig`, or `echoes.withAnalytics(source)`. New types: `FeedbackSessionSource`, `FeedbackSessionContext`.
+
+### Fixed
+
+- `EventBatcher#flush()` called while a flush was in flight returned at once without sending the events queued meanwhile. It now waits for the flight and sends them.
+
 ## 1.2.2
 
 Security update. The fixed advisories are all in build and test tooling, which is not shipped in the package; the published code is unchanged.
