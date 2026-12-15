@@ -39,6 +39,15 @@ export interface PostOptions {
   keepalive?: boolean;
   /** Abort after this many ms; 0 for no timeout */
   timeoutMs?: number;
+  /** Cancels the request (opt-out): nothing is sent once it has aborted */
+  signal?: AbortSignal;
+}
+
+/** The error a cancelled upload rejects with */
+export function abortError(message = "The upload was cancelled"): Error {
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
 }
 
 /**
@@ -54,12 +63,16 @@ export async function postJson(
   body: string,
   options: PostOptions = {}
 ): Promise<PostResult> {
+  const outer = options.signal;
+  if (outer?.aborted) throw abortError();
   const keepalive = options.keepalive === true && byteLength(body) <= KEEPALIVE_MAX_BYTES;
   const timeoutMs = options.timeoutMs ?? UPLOAD_TIMEOUT_MS;
 
   const controller =
-    timeoutMs > 0 && typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    (timeoutMs > 0 || outer) && typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  const onOuterAbort = () => controller?.abort();
+  outer?.addEventListener("abort", onOuterAbort, { once: true });
 
   const send = (withKeepalive: boolean) =>
     fetch(url, {
@@ -81,6 +94,7 @@ export async function postJson(
       // The keepalive quota is shared by every in-flight keepalive request,
       // so a small body can still be refused: send it again without.
       if (error instanceof Error && error.name === "AbortError") throw error;
+      if (outer?.aborted) throw abortError();
       return send(false);
     }
   };
@@ -92,6 +106,7 @@ export async function postJson(
     return { ok: response.ok, status: response.status, statusText: response.statusText, data };
   } finally {
     clearTimeout(timer);
+    outer?.removeEventListener("abort", onOuterAbort);
   }
 }
 
