@@ -203,6 +203,8 @@ export class Echoes {
         feedbackId: data.feedbackId,
         category: params.category,
       });
+      // Send the marker and the last replay data now, without waiting
+      this.flushInBackground();
     }
 
     return data;
@@ -421,6 +423,18 @@ export class Echoes {
       this.log("Analytics flush failed, sending feedback anyway:", error);
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  private flushInBackground(): void {
+    const analytics = this.config.analytics;
+    if (!analytics?.flush) return;
+    try {
+      void Promise.resolve(analytics.flush()).catch((error: unknown) => {
+        this.log("Analytics flush after feedback failed:", error);
+      });
+    } catch (error) {
+      this.log("Analytics flush after feedback failed:", error);
     }
   }
 

@@ -334,9 +334,12 @@ export function EchoesAnalyticsProvider({
     }
   }, [config.debug]);
 
-  // Flush events
+  // Flush events and buffered replay data
   const flush = useCallback(async () => {
-    await eventBatcherRef.current?.flush();
+    await Promise.all([
+      eventBatcherRef.current?.flush(),
+      recordingManagerRef.current?.flush(),
+    ]);
   }, []);
 
   // Context value

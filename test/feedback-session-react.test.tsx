@@ -54,7 +54,8 @@ describe("EchoesProvider with analytics", () => {
     });
 
     expect(metadataOf(calls[0].body)._session).toEqual({ sessionId: "sess_1", visitorId: "vis_1" });
-    expect(analytics.flush).toHaveBeenCalledTimes(1);
+    // Once before sending, once after tracking the marker
+    expect(analytics.flush).toHaveBeenCalledTimes(2);
     expect(analytics.track).toHaveBeenCalledWith("feedback_submitted", {
       feedbackId: "fb_1",
       category: "bug",

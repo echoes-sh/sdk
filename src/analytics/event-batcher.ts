@@ -4,6 +4,14 @@ import type {
   EventBatch,
   EventBatchResponse,
 } from "./types";
+import {
+  KEEPALIVE_MAX_BYTES,
+  MAX_EVENTS_PER_BATCH,
+  MAX_POST_BYTES,
+  byteLength,
+  postJson,
+  splitBySize,
+} from "./transport";
 
 interface EventBatcherConfig {
   /** API key for authentication */
@@ -26,6 +34,9 @@ const DEFAULT_BASE_URL = "https://echoes.sh";
 const MAX_RETRY_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 1000;
 
+/** Room left in a POST for the batch envelope (ids, session metadata) */
+const ENVELOPE_RESERVE_BYTES = 8 * 1024;
+
 /**
  * Batches and sends tracking events to the server
  */
@@ -37,6 +48,7 @@ export class EventBatcher {
   private nextFlush: Promise<void> | null = null;
   private retryQueue: TrackingEvent[] = [];
   private destroyed: boolean = false;
+  private removeUnloadHandlers: (() => void) | null = null;
 
   constructor(config: EventBatcherConfig) {
     this.config = {
@@ -84,17 +96,24 @@ export class EventBatcher {
 
     // Use multiple events for maximum compatibility
     const flushOnUnload = () => this.flushSync();
+    // Also flush when tab is hidden (mobile browsers)
+    const flushOnHidden = () => {
+      if (document.visibilityState === "hidden") {
+        this.flush();
+      }
+    };
 
     window.addEventListener("beforeunload", flushOnUnload);
     window.addEventListener("pagehide", flushOnUnload);
     window.addEventListener("unload", flushOnUnload);
+    document.addEventListener("visibilitychange", flushOnHidden);
 
-    // Also flush when tab is hidden (mobile browsers)
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") {
-        this.flush();
-      }
-    });
+    this.removeUnloadHandlers = () => {
+      window.removeEventListener("beforeunload", flushOnUnload);
+      window.removeEventListener("pagehide", flushOnUnload);
+      window.removeEventListener("unload", flushOnUnload);
+      document.removeEventListener("visibilitychange", flushOnHidden);
+    };
   }
 
   /**
@@ -127,49 +146,70 @@ export class EventBatcher {
   }
 
   private async flushQueue(): Promise<void> {
-    // Take all events from queue
-    const events = [...this.queue];
-    this.queue = [];
-
-    // Add any retry events
-    if (this.retryQueue.length > 0) {
-      events.unshift(...this.retryQueue);
-      this.retryQueue = [];
-    }
-
-    try {
-      await this.sendBatch(events);
-    } catch (error) {
-      this.log("Flush failed, requeueing events:", error);
-      // Requeue events for retry (limit to avoid infinite growth)
-      this.retryQueue = events.slice(0, this.config.batchSize * 3);
-      this.config.onError?.(error instanceof Error ? error : new Error(String(error)));
-    }
-  }
-
-  /**
-   * Synchronous flush for use in unload handlers
-   * Uses sendBeacon for reliability
-   */
-  private flushSync(): void {
-    if (this.destroyed || this.queue.length === 0) return;
-
-    const events = [...this.queue, ...this.retryQueue];
+    // Retry events first, then everything queued so far
+    const events = [...this.retryQueue, ...this.queue];
     this.queue = [];
     this.retryQueue = [];
 
-    if (events.length === 0) return;
+    // Stay within the endpoint's limits: at most 500 events and 768 KiB a POST
+    const batches = this.split(events);
 
-    this.sendBeacon(events);
+    for (let i = 0; i < batches.length; i++) {
+      try {
+        await this.sendBatch(batches[i]);
+      } catch (error) {
+        this.log("Flush failed, requeueing events:", error);
+        // Requeue this batch and the ones not sent yet (limited to avoid infinite growth)
+        const unsent = batches.slice(i).flat();
+        this.retryQueue = unsent.slice(0, this.config.batchSize * 3);
+        this.config.onError?.(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+    }
   }
 
   /**
-   * Sends a batch of events to the server
+   * Splits events into batches the endpoint accepts. An event too large to
+   * send on its own is dropped and reported through onError.
    */
-  private async sendBatch(
-    events: TrackingEvent[],
-    attempt: number = 1
-  ): Promise<void> {
+  private split(events: TrackingEvent[]): TrackingEvent[][] {
+    const { groups, oversized } = splitBySize(
+      events,
+      MAX_EVENTS_PER_BATCH,
+      MAX_POST_BYTES - ENVELOPE_RESERVE_BYTES,
+      (event) => byteLength(JSON.stringify(event)) + 1
+    );
+    if (oversized.length > 0) {
+      this.log("Dropping events too large to send:", oversized.length);
+      this.config.onError?.(
+        new Error(`Dropped ${oversized.length} analytics event(s) larger than the upload limit`)
+      );
+    }
+    return groups;
+  }
+
+  /**
+   * Synchronous flush for use in unload handlers and on destroy.
+   * Sends with keepalive while the bodies fit the browser's keepalive quota.
+   */
+  private flushSync(): void {
+    if (this.queue.length === 0 && this.retryQueue.length === 0) return;
+
+    const events = [...this.retryQueue, ...this.queue];
+    this.queue = [];
+    this.retryQueue = [];
+
+    let keepaliveBytes = 0;
+    for (const batch of this.split(events)) {
+      const body = JSON.stringify(this.payload(batch));
+      const size = byteLength(body);
+      const keepalive = keepaliveBytes + size <= KEEPALIVE_MAX_BYTES;
+      if (keepalive) keepaliveBytes += size;
+      this.sendBeacon(body, keepalive);
+    }
+  }
+
+  private payload(events: TrackingEvent[]): EventBatch {
     const sessionManager = this.config.sessionManager;
 
     const payload: EventBatch = {
@@ -184,20 +224,28 @@ export class EventBatcher {
       payload.session = sessionManager.getSessionMetadata();
     }
 
+    return payload;
+  }
+
+  /**
+   * Sends a batch of events to the server
+   */
+  private async sendBatch(
+    events: TrackingEvent[],
+    attempt: number = 1
+  ): Promise<void> {
+    const sessionManager = this.config.sessionManager;
+    const body = JSON.stringify(this.payload(events));
+
     this.log("Sending batch:", events.length, "events");
 
     try {
-      const response = await fetch(
+      // keepalive only when small: a larger keepalive request is rejected
+      const response = await postJson(
         `${this.config.baseUrl}/api/v1/analytics/events`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": this.config.apiKey,
-          },
-          body: JSON.stringify(payload),
-          keepalive: true,
-        }
+        this.config.apiKey,
+        body,
+        { keepalive: true }
       );
 
       if (!response.ok) {
@@ -226,74 +274,45 @@ export class EventBatcher {
   }
 
   /**
-   * Sends events using fetch with keepalive (for unload handlers)
-   * This is preferred over sendBeacon as it supports custom headers
+   * Best-effort send for unload handlers and destroy, without waiting.
+   * Uses fetch rather than sendBeacon so the API key stays in a header.
    */
-  private sendBeacon(events: TrackingEvent[]): boolean {
+  private sendBeacon(body: string, keepalive: boolean): void {
     const sessionManager = this.config.sessionManager;
 
-    const payload: EventBatch = {
-      sessionId: sessionManager.getSessionId(),
-      visitorId: sessionManager.getVisitorId(),
-      userIdentifier: sessionManager.getUserIdentifier() ?? undefined,
-      events,
-    };
-
-    if (sessionManager.isFirstBatchForSession()) {
-      payload.session = sessionManager.getSessionMetadata();
-    }
-
     try {
-      // Use fetch with keepalive instead of sendBeacon to support headers
-      // This keeps the API key secure in the header rather than URL
-      fetch(`${this.config.baseUrl}/api/v1/analytics/events`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": this.config.apiKey,
-        },
-        body: JSON.stringify(payload),
-        keepalive: true,
-      }).then(() => {
-        sessionManager.markFirstBatchSent();
-      }).catch(() => {
-        // Silently fail - this is a best-effort send during page unload
-      });
+      postJson(`${this.config.baseUrl}/api/v1/analytics/events`, this.config.apiKey, body, {
+        keepalive,
+        timeoutMs: 0,
+      })
+        .then((response) => {
+          if (response.ok) sessionManager.markFirstBatchSent();
+        })
+        .catch(() => {
+          // Silently fail - this is a best-effort send during page unload
+        });
 
-      this.log("Keepalive fetch sent");
-      return true;
+      this.log(keepalive ? "Keepalive fetch sent" : "Fetch sent");
     } catch {
       // Fallback to sync XHR if fetch fails
-      this.sendSyncXHR(events);
-      return true;
+      this.sendSyncXHR(body);
     }
   }
 
   /**
    * Fallback synchronous XHR for older browsers
    */
-  private sendSyncXHR(events: TrackingEvent[]): void {
+  private sendSyncXHR(body: string): void {
     if (typeof XMLHttpRequest === "undefined") return;
 
     const sessionManager = this.config.sessionManager;
-
-    const payload: EventBatch = {
-      sessionId: sessionManager.getSessionId(),
-      visitorId: sessionManager.getVisitorId(),
-      userIdentifier: sessionManager.getUserIdentifier() ?? undefined,
-      events,
-    };
-
-    if (sessionManager.isFirstBatchForSession()) {
-      payload.session = sessionManager.getSessionMetadata();
-    }
 
     try {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `${this.config.baseUrl}/api/v1/analytics/events`, false);
       xhr.setRequestHeader("Content-Type", "application/json");
       xhr.setRequestHeader("x-api-key", this.config.apiKey);
-      xhr.send(JSON.stringify(payload));
+      xhr.send(body);
 
       if (xhr.status >= 200 && xhr.status < 300) {
         sessionManager.markFirstBatchSent();
@@ -318,20 +337,21 @@ export class EventBatcher {
   }
 
   /**
-   * Destroys the batcher, flushing remaining events
+   * Destroys the batcher, sending the events still queued
    */
   destroy(): void {
     if (this.destroyed) return;
-
-    this.destroyed = true;
 
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.removeUnloadHandlers?.();
+    this.removeUnloadHandlers = null;
 
-    // Final flush
+    // Final flush, before marking destroyed (flush and add stop working after)
     this.flushSync();
+    this.destroyed = true;
   }
 
   /**

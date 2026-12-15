@@ -51,7 +51,7 @@ describe("send() with an analytics session", () => {
     });
   });
 
-  it("flushes pending analytics events before posting the feedback", async () => {
+  it("flushes before posting the feedback, and again after tracking the marker", async () => {
     const order: string[] = [];
     const { fn } = mockFetch(accepted);
     fn.mockImplementationOnce(async () => {
@@ -62,10 +62,24 @@ describe("send() with an analytics session", () => {
       flush: vi.fn(async () => {
         order.push("flush");
       }),
+      track: vi.fn(() => {
+        order.push("track");
+      }),
     });
 
     await client(analytics).bug("broken");
-    expect(order).toEqual(["flush", "feedback"]);
+    expect(order).toEqual(["flush", "feedback", "track", "flush"]);
+  });
+
+  it("does not wait for the flush after the feedback", async () => {
+    mockFetch(accepted);
+    let calls = 0;
+    const analytics = source({
+      // The first flush (before sending) resolves; the second never does
+      flush: vi.fn(() => (++calls === 1 ? Promise.resolve() : new Promise<void>(() => {}))),
+    });
+    await expect(client(analytics).bug("x")).resolves.toEqual({ success: true, feedbackId: "fb_1" });
+    expect(analytics.flush).toHaveBeenCalledTimes(2);
   });
 
   it("tracks feedback_submitted with the feedback id once it is accepted", async () => {
@@ -87,6 +101,7 @@ describe("send() with an analytics session", () => {
     const analytics = source();
     await expect(client(analytics).bug("x")).rejects.toBeInstanceOf(EchoesError);
     expect(analytics.track).not.toHaveBeenCalled();
+    expect(analytics.flush).toHaveBeenCalledTimes(1);
   });
 
   it("leaves out visitorId when there is none", async () => {

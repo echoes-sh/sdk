@@ -13,6 +13,15 @@
 ### Fixed
 
 - `EventBatcher#flush()` called while a flush was in flight returned at once without sending the events queued meanwhile. It now waits for the flight and sends them.
+- `EventBatcher#destroy()` skipped its final flush, so events still queued at teardown (such as the `feedback_submitted` marker) were lost. It now sends them, and removes its page unload listeners.
+- Uploads used `keepalive` whatever their size, and browsers refuse a keepalive body over 64 KiB, so large recording chunks failed and were retried forever, holding back every chunk after them. Event batches and recording chunks now use keepalive only when small, and send again without it when the browser refuses one. Uploads time out after 20 seconds.
+- Event batches are split to at most 500 events and 720 KiB a POST, and recording chunks are split to fit 720 KiB, numbered in order. An event too large to send on its own is dropped and reported through `onError`.
+- `RecordingManager#flush()` called during an upload returned at once; it now waits and uploads what came in meanwhile. A failed chunk keeps its start time for the retry.
+- `RecordingManager#destroy()` sends its last chunk compressed and split like any other, instead of one uncompressed keepalive request that was refused when large.
+
+### Changed
+
+- The analytics context's `flush()` now also uploads buffered replay data. Feedback calls it before sending, so the last interactions are in the replay, and again after tracking `feedback_submitted`, without waiting. A recording failure never blocks the feedback.
 
 ## 1.2.2
 
