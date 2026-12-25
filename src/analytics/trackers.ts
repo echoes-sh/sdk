@@ -1,5 +1,7 @@
 import type { EventBatcher } from "./event-batcher";
+import type { SessionManager } from "./session-manager";
 import type { TrackingEvent } from "./types";
+import { defaultSanitizeUrl } from "./privacy";
 
 // ============================================================================
 // BASE TRACKER
@@ -8,16 +10,20 @@ import type { TrackingEvent } from "./types";
 interface BaseTrackerConfig {
   batcher: EventBatcher;
   debug?: boolean;
+  /** Applied to every URL the tracker sends (default: origin + path) */
+  sanitizeUrl?: (url: string) => string;
 }
 
 abstract class BaseTracker {
   protected batcher: EventBatcher;
   protected debug: boolean;
   protected destroyed: boolean = false;
+  protected sanitizeUrl: (url: string) => string;
 
   constructor(config: BaseTrackerConfig) {
     this.batcher = config.batcher;
     this.debug = config.debug ?? false;
+    this.sanitizeUrl = config.sanitizeUrl ?? defaultSanitizeUrl;
   }
 
   protected log(...args: unknown[]): void {
@@ -26,14 +32,16 @@ abstract class BaseTracker {
     }
   }
 
-  protected addEvent(event: Omit<TrackingEvent, "timestamp" | "url">): void {
+  protected addEvent(
+    event: Omit<TrackingEvent, "timestamp" | "url"> & { timestamp?: number; url?: string }
+  ): void {
     if (this.destroyed) return;
 
     const fullEvent: TrackingEvent = {
-      ...event,
       timestamp: Date.now(),
-      url: typeof window !== "undefined" ? window.location.href : "",
-    };
+      ...event,
+      url: event.url ?? (typeof window !== "undefined" ? this.sanitizeUrl(window.location.href) : ""),
+    } as TrackingEvent;
 
     this.batcher.add(fullEvent);
   }
@@ -550,7 +558,7 @@ export class ErrorTracker extends BaseTracker {
       errorMessage: event.message,
       errorStack: event.error?.stack,
       errorType: event.error?.name || "Error",
-      errorSource: event.filename,
+      errorSource: event.filename ? this.sanitizeUrl(event.filename) : undefined,
       errorLine: event.lineno,
       errorColumn: event.colno,
     });
@@ -596,6 +604,16 @@ export class ErrorTracker extends BaseTracker {
 interface PageViewTrackerConfig extends BaseTrackerConfig {
   /** Callback when page changes */
   onPageChange?: (url: string) => void;
+  /** A page view is the visitor's activity: after a long pause it starts a new session */
+  sessionManager?: SessionManager;
+  /** Send the page title @default true */
+  sendPageTitle?: boolean;
+  /** Send the referrer @default true */
+  sendReferrer?: boolean;
+  /** Track page views automatically (history changes, title changes); false: only trackManualPageView() and trackSessionStart() @default true */
+  automatic?: boolean;
+  /** Send the time spent on the previous page (a visibility_change event) on navigation @default true */
+  trackTimeOnPage?: boolean;
 }
 
 /**
@@ -603,22 +621,39 @@ interface PageViewTrackerConfig extends BaseTrackerConfig {
  * Works with Next.js App Router via MutationObserver or history API
  */
 export class PageViewTracker extends BaseTracker {
+  /** For navigation detection only. Never sent, including as a referrer. */
+  private lastLocation = "";
+  /** The last page sent, sanitized */
   private lastUrl: string = "";
   private lastTitle: string = "";
   private pageStartTime: number = Date.now();
   private observer: MutationObserver | null = null;
   private popstateHandler: () => void;
   private onPageChange?: (url: string) => void;
+  private sessionManager?: SessionManager;
+  private sendPageTitle: boolean;
+  private sendReferrer: boolean;
+  private trackTimeOnPage: boolean;
+  private navigationTimer: ReturnType<typeof setTimeout> | null = null;
+  private unpatchHistory: (() => void) | null = null;
+  /** A page view is starting the new session itself: no separate one */
+  private inPageView = false;
 
   constructor(config: PageViewTrackerConfig) {
     super(config);
     this.onPageChange = config.onPageChange;
+    this.sessionManager = config.sessionManager;
+    this.sendPageTitle = config.sendPageTitle ?? true;
+    this.sendReferrer = config.sendReferrer ?? true;
+    this.trackTimeOnPage = config.trackTimeOnPage ?? true;
 
     this.popstateHandler = this.handlePopState.bind(this);
-    this.attach();
+    if (config.automatic !== false) {
+      this.attach();
 
-    // Track initial page view
-    this.trackPageView();
+      // Track initial page view
+      this.trackPageView();
+    }
   }
 
   private attach(): void {
@@ -639,17 +674,25 @@ export class PageViewTracker extends BaseTracker {
   private patchHistoryMethods(): void {
     if (typeof history === "undefined") return;
 
-    const originalPushState = history.pushState.bind(history);
-    const originalReplaceState = history.replaceState.bind(history);
+    const originalPushState = history.pushState;
+    const originalReplaceState = history.replaceState;
 
-    history.pushState = (...args) => {
-      originalPushState(...args);
-      this.handleNavigation();
+    const pushState: History["pushState"] = (...args) => {
+      originalPushState.apply(history, args);
+      if (!this.destroyed) this.handleNavigation();
     };
+    const replaceState: History["replaceState"] = (...args) => {
+      originalReplaceState.apply(history, args);
+      if (!this.destroyed) this.handleNavigation();
+    };
+    history.pushState = pushState;
+    history.replaceState = replaceState;
 
-    history.replaceState = (...args) => {
-      originalReplaceState(...args);
-      this.handleNavigation();
+    this.unpatchHistory = () => {
+      // Put the originals back unless something patched over ours since
+      // (then ours stays in the chain, passing calls through)
+      if (history.pushState === pushState) history.pushState = originalPushState;
+      if (history.replaceState === replaceState) history.replaceState = originalReplaceState;
     };
   }
 
@@ -678,24 +721,36 @@ export class PageViewTracker extends BaseTracker {
   }
 
   private handleNavigation(): void {
+    if (this.destroyed) return;
     // Small delay to let the page update
-    setTimeout(() => {
-      const currentUrl = window.location.href;
-      if (currentUrl !== this.lastUrl) {
+    if (this.navigationTimer) clearTimeout(this.navigationTimer);
+    this.navigationTimer = setTimeout(() => {
+      this.navigationTimer = null;
+      if (window.location.href !== this.lastLocation) {
         this.trackPageView();
       }
     }, 100);
   }
 
-  private trackPageView(): void {
+  private trackPageView(options: { url?: string; timestamp?: number; title?: string } = {}): void {
     if (this.destroyed) return;
     if (typeof window === "undefined") return;
 
-    const currentUrl = window.location.href;
-    const currentTitle = document.title;
+    const currentUrl = this.sanitizeUrl(options.url ?? window.location.href);
+    const currentTitle = options.title ?? document.title;
 
-    // Track time on previous page
-    if (this.lastUrl) {
+    // A page view is the visitor's activity: after a long pause this starts a
+    // new session, and the page view is its first event
+    this.inPageView = true;
+    let newSession = false;
+    try {
+      newSession = this.sessionManager?.activity() ?? false;
+    } finally {
+      this.inPageView = false;
+    }
+
+    // Track time on previous page (not when it belonged to an ended session)
+    if (this.trackTimeOnPage && this.lastUrl && !newSession) {
       const timeOnPage = Math.round((Date.now() - this.pageStartTime) / 1000);
       this.addEvent({
         type: "visibility_change",
@@ -704,19 +759,29 @@ export class PageViewTracker extends BaseTracker {
       });
     }
 
-    // Track new page view
+    this.emitPageView(currentUrl, currentTitle, this.lastUrl || this.documentReferrer(), options.timestamp);
+  }
+
+  private documentReferrer(): string {
+    return typeof document !== "undefined" && document.referrer ? this.sanitizeUrl(document.referrer) : "";
+  }
+
+  private emitPageView(url: string, title: string, referrer: string, timestamp?: number): void {
     this.addEvent({
       type: "pageview",
-      pageTitle: currentTitle,
-      referrer: this.lastUrl || document.referrer,
+      url,
+      ...(timestamp !== undefined ? { timestamp } : {}),
+      ...(this.sendPageTitle ? { pageTitle: title } : {}),
+      ...(this.sendReferrer && referrer ? { referrer } : {}),
     });
 
-    this.lastUrl = currentUrl;
-    this.lastTitle = currentTitle;
+    this.lastLocation = typeof window !== "undefined" ? window.location.href : "";
+    this.lastUrl = url;
+    this.lastTitle = typeof document !== "undefined" ? document.title : title;
     this.pageStartTime = Date.now();
 
-    this.onPageChange?.(currentUrl);
-    this.log("Page view tracked:", currentUrl);
+    this.onPageChange?.(url);
+    this.log("Page view tracked:", url);
   }
 
   /**
@@ -724,9 +789,27 @@ export class PageViewTracker extends BaseTracker {
    */
   trackManualPageView(url?: string): void {
     if (url) {
-      this.lastUrl = url;
+      this.lastUrl = this.sanitizeUrl(url);
     }
     this.trackPageView();
+  }
+
+  /**
+   * Tracks a page view, optionally of another URL than the current one (such
+   * as the entrance page, captured before the SDK loaded) and at another time.
+   */
+  trackPage(options: { url?: string; timestamp?: number; title?: string } = {}): void {
+    this.trackPageView(options);
+  }
+
+  /**
+   * The first event of a session that started on this page (after a pause or
+   * a sign-out): a page view of the page the visitor is on.
+   */
+  trackSessionStart(): void {
+    // (only for an app that tracks page views, automatically or by hand)
+    if (this.destroyed || this.inPageView || typeof window === "undefined" || !this.lastUrl) return;
+    this.emitPageView(this.sanitizeUrl(window.location.href), document.title, "");
   }
 
   destroy(): void {
@@ -734,8 +817,15 @@ export class PageViewTracker extends BaseTracker {
     if (typeof window !== "undefined") {
       window.removeEventListener("popstate", this.popstateHandler);
     }
+    if (this.navigationTimer) {
+      clearTimeout(this.navigationTimer);
+      this.navigationTimer = null;
+    }
+    this.unpatchHistory?.();
+    this.unpatchHistory = null;
     if (this.observer) {
       this.observer.disconnect();
+      this.observer = null;
     }
     this.log("Destroyed");
   }

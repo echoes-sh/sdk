@@ -47,6 +47,8 @@ export type {
   FeedbackCategory,
   SendFeedbackParams,
   FeedbackResponse,
+  FeedbackSessionSource,
+  FeedbackSessionContext,
   RatingSubject,
   RatingStars,
   RatingExperimentRef,
@@ -58,6 +60,9 @@ export type {
 export type {
   AnalyticsConfig,
   AnalyticsContextValue,
+  AnalyticsControls,
+  PageViewOptions,
+  AnalyticsTrackOptions,
   TrackingEvent,
   EventType,
   SessionMetadata,

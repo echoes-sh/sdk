@@ -1,8 +1,20 @@
 // Types
 export * from "./types";
 
+// Analytics client (without React)
+export {
+  EchoesAnalytics,
+  createEchoesAnalytics,
+  resolveAnalyticsConfig,
+} from "./analytics-client";
+export type { ResolvedAnalyticsConfig } from "./analytics-client";
+
+// Privacy helpers
+export { defaultSanitizeUrl, scrubCssUrls, MEDIA_BLOCK_SELECTOR } from "./privacy";
+
 // Core classes
 export { SessionManager } from "./session-manager";
+export type { SessionChange, SessionChangeListener, SessionChangeReason } from "./session-manager";
 export { EventBatcher } from "./event-batcher";
 export { RecordingManager } from "./recording-manager";
 
