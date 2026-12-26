@@ -79,13 +79,13 @@
     }
   },
   "dependencies": {
-    "@rrweb/record": "^2.2.2",
-    "@rrweb/types": "^2.2.2"
+    "@rrweb/record": "^2.4.2",
+    "@rrweb/types": "^2.4.2"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
-    "@types/node": "^22.20.7",
+    "@types/node": "^22.20.8",
     "@types/react": "^18.2.0",
     "@types/react-dom": "^18.2.0",
     "jsdom": "^26.1.0",
