@@ -81,7 +81,10 @@ function App() {
 #### Constructor
 
 ```typescript
-new Echoes(config: EchoesConfig)
+import { Echoes, type EchoesConfig } from "@echoessh/sdk";
+
+const config: EchoesConfig = { apiKey: "YOUR_ECHOES_API_KEY" };
+const echoes = new Echoes(config);
 ```
 
 | Option | Type | Required | Default | Description |
@@ -438,25 +441,47 @@ Mount `EchoesAnalyticsProvider` and `EchoesProvider` together (in either order) 
 Call `identify()` on every load once the user is signed in, and send the same id as `userIdentifier` with feedback, so the dashboard can also list that user's other sessions.
 
 ```tsx
-<EchoesAnalyticsProvider config={{ apiKey: "ek_live_xxx" }}>
-  <EchoesProvider config={{ apiKey: "ek_live_xxx" }}>
-    <App />
-  </EchoesProvider>
-</EchoesAnalyticsProvider>
+import { useEffect, type FormEvent } from "react";
+import {
+  EchoesAnalyticsProvider,
+  EchoesProvider,
+  useEchoesAnalytics,
+  useFeedback,
+} from "@echoessh/sdk/react";
 
-function SignedIn({ user }) {
-  const { identify } = useEchoesAnalytics();
-  useEffect(() => identify(user.id), [user.id]);
-  // …
+function FeedbackPage({ userId }: { userId: string }) {
+  return (
+    <EchoesAnalyticsProvider config={{ apiKey: "YOUR_ECHOES_API_KEY" }}>
+      <EchoesProvider config={{ apiKey: "YOUR_ECHOES_API_KEY" }}>
+        <HelpForm userId={userId} />
+      </EchoesProvider>
+    </EchoesAnalyticsProvider>
+  );
 }
 
-function HelpForm({ user }) {
-  const { send } = useFeedback();
-  const onSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    send({ category: "bug", message, userIdentifier: user.id });
-  };
-  return <form onSubmit={onSubmit} />;
+function HelpForm({ userId }: { userId: string }) {
+  const { identify } = useEchoesAnalytics();
+  const { send, isLoading, isSuccess, error } = useFeedback();
+  useEffect(() => identify(userId), [identify, userId]);
+
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const message = new FormData(event.currentTarget).get("message");
+    if (typeof message === "string") {
+      void send({ category: "bug", message, userIdentifier: userId }).catch(() => {
+        // useFeedback exposes the error below.
+      });
+    }
+  }
+
+  return (
+    <form onSubmit={onSubmit}>
+      <textarea name="message" required />
+      <button disabled={isLoading}>Send feedback</button>
+      {isSuccess && <p>Thanks for your feedback!</p>}
+      {error && <p>{error.message}</p>}
+    </form>
+  );
 }
 ```
 
@@ -522,14 +547,19 @@ A replay event too large to upload (over Echoes' 768 KiB request limit even on i
 Hook with loading and error states for sending feedback.
 
 ```tsx
+import { useState, type FormEvent } from "react";
+import { useFeedback } from "@echoessh/sdk/react";
+
 function FeedbackForm() {
   const { send, isLoading, isSuccess, error, reset } = useFeedback();
   const [message, setMessage] = useState("");
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    await send({ category: "bug", message });
-  };
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void send({ category: "bug", message }).catch(() => {
+      // useFeedback exposes the error below.
+    });
+  }
 
   if (isSuccess) {
     return (
